@@ -134,9 +134,14 @@ priv fn Indexes.let_go(a: Indexes, name: str) needs { std.sys.Fs } {
     }
 }
 
-/// Waits until nobody else has it, and closes it. For who holds it.
-priv fn Indexes.close_held(a: Indexes, name: str) needs { std.sys.Fs, std.tasks.Tasks } {
+/// So that who merges gives it back soon.
+priv fn Indexes.end_merges_held(a: Indexes, name: str) {
     a.state.with { mut s => if place(s, name) is .Some(i) { for x in s.all[i].index.view_linear() { std.sync.Shared.with(x, { x: fulltext.Index => x.end_merges() }) } } }
+}
+
+/// Waits until nobody else has it, and closes it, with what was not committed. For who holds it.
+priv fn Indexes.close_held(a: Indexes, name: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    a.end_merges_held(name)
     while true {
         if a.state.with({ mut s => match place(s, name) { .Some(i) => close_free(mut s.all[i].index, false), .None => true } }) { return () }
         wait()
@@ -195,18 +200,28 @@ pub fn Indexes.close_one(a: Indexes, name: str, now: u64) -> bool needs { std.sy
     let open = a.hold(name)
     if !open { a.let_go(name); if fulltext.Index.is_there(a.folder(name)) { return false }; fail NotThere { name: name.clone() } }
     // Beside the others: a commit can take long.
+    a.commit_held(name, now) catch { e => { a.let_go(name); fail e } }
+    a.end_merges_held(name)
+    // Who had it already can write until they give it back, also after that commit. So it closes only without changes.
+    while !a.state.with({ mut s => match place(s, name) { .Some(i) => close_free(mut s.all[i].index, true), .None => true } }) {
+        wait()
+        a.commit_held(name, now) catch { e => { a.let_go(name); fail e } }
+    }
+    a.let_go(name)
+    true
+}
+
+/// Commits an index that is held. Without changes it does nothing.
+priv fn Indexes.commit_held(a: Indexes, name: str, now: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
     let x: Vec<std.sync.Shared<fulltext.Index>> = a.state.with { mut s =>
         let one = std.Vec.new_linear<std.sync.Shared<fulltext.Index>>()
-        if place(s, name) is .Some(i) { one.push_linear(std.sync.Shared.share(s.all[i].index.view_linear()[0])) }
+        if place(s, name) is .Some(i) { for own in s.all[i].index.view_linear() { one.push_linear(std.sync.Shared.share(own)) } }
         one
     }
     let fault: Option<segments.Broken> = .None
     for i in x.view_linear() { std.sync.Shared.with(i, { x: fulltext.Index => let _: u64 = x.commit(now) catch { e => { fault = .Some(e); 0 } } }) }
     x.drain_with({ move x: std.sync.Shared<fulltext.Index> => give_back(move x) })
-    if fault is .Some(e) { a.let_go(name); fail e.clone() }
-    a.close_held(name)
-    a.let_go(name)
-    true
+    if fault is .Some(e) { fail e.clone() }
 }
 
 /// Commits and closes all; what did not work comes back.
