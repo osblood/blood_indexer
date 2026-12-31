@@ -32,7 +32,7 @@ Blood Indexer is organized as five standalone Blood libraries plus a thin RPC an
   - Standard CLI (--server, --start, --status)
 ```
 
-Because the five libraries under `lib/` have zero dependency on RPC or Hero networking, other Blood programs can embed full-text search directly in four lines of code (`fulltext.Index.create`, `add`, `commit`, `search`).
+Because the five libraries under `lib/` have zero dependency on RPC or Hero networking, other Blood apps can embed full-text search directly in four lines of code (`fulltext.Index.create`, `add`, `commit`, `search`).
 
 ## On-Disk Layout and Commit Safety
 
