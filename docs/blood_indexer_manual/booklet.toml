@@ -1,0 +1,18 @@
+title    = "Blood Indexer Manual"
+subtitle = "Full-text search, schemas, queries, and service operations on Hero"
+author   = "Hero Engineering"
+date     = "2026"
+template = "clean-eu"
+formats  = ["pdf", "ebook"]
+
+[pagination]
+h1_page_break_before        = true
+keep_headings_with_next     = true
+avoid_break_inside_tables   = true
+avoid_break_inside_figures  = true
+avoid_break_inside_callouts = true
+
+[toc]
+enabled = true
+depth   = 3
+title   = "Table of Contents"

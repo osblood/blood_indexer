@@ -5,7 +5,15 @@ CONTRACT = hero_indexer
 COMPAT_CMD = python3 compatibility_test/compare.py
 
 ##@ blood_indexer
-.PHONY: contract performance screens test-screens
+.PHONY: contract performance screens test-screens docs-check docs-build
+HDOCS ?= $(if $(wildcard $(HOME)/hero/bin/hdocs),$(HOME)/hero/bin/hdocs,$(shell command -v hdocs))
+
+docs-check: ## Check manual chapter order and links
+	@$(HDOCS) check docs/blood_indexer_manual
+
+docs-build: ## Build PDF and ebook manual
+	@$(HDOCS) build docs/blood_indexer_manual --strict
+
 contract: ## Copy the contract again from ../hero_indexer, not the screens: those are ours. Commit it by itself
 	@rsync -a --delete --exclude=/oschema --exclude=/happs --exclude=/happs2 ../hero_indexer/services/hero_indexer/ services/hero_indexer/
 	@git status --short services

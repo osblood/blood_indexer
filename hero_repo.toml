@@ -29,3 +29,21 @@ dependencies = []
 name = "hindex"
 server_args = ["--server"]
 description = "The server (--server) and the command line."
+
+[[content]]
+name         = "blood_indexer_docs"
+path         = "docs"
+display      = "Blood Indexer Docs"
+description  = "Documentation collection for blood_indexer."
+status       = "ok"
+content_type = "hero_collection"
+dependencies = []
+
+[[content]]
+name         = "blood_indexer_manual"
+path         = "docs/blood_indexer_manual"
+display      = "Blood Indexer Manual"
+description  = "End-user and operations manual for blood_indexer."
+status       = "ok"
+content_type = "hero_doc"
+dependencies = []
