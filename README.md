@@ -139,6 +139,6 @@ Measured on 31 December 2026 in containers, on the same four processors, in the 
 
 "Resident" is high because each thread that searches maps the files for itself, and Linux counts the same pages of the file each time. They are in memory once, and go when others need the room.
 
-## Licence of others
+## Licence
 
-Parts follow Tantivy (MIT) and the stemmer of Snowball (BSD). See [NOTICE](NOTICE).
+Apache License 2.0, copyright 2026 Incubaid NV, Belgium: [LICENSE](LICENSE), [NOTICE](NOTICE). Parts follow Tantivy (MIT) and the stemmer of Snowball (BSD): their licences are in the notice too.
