@@ -1,0 +1,102 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_indexer"
+domain  = "db"
+summary = "hero_indexer database management"
+source_hash = "sha256:ed0899c83449bc75419d562572e2665995d20bfa7416e83379e878622c9be7f8"
+
+purposes = [
+  "I need a fresh database for my search logs",
+  "Delete the database from last quarter",
+  "Close all open databases",
+  "Reset the demo database with sample documents again",
+  "Check if the config database exists",
+  "The products database schema appears empty after creation",
+  "Close the database that is hanging after a bulk insert",
+  "The users database is using 50MB but shows zero documents",
+  "Verify whether the new database exists after a failed creation attempt",
+  "Force a commit to update the index size for the articles database",
+  "Initialize a blank database with no predefined fields for testing",
+  "Check the size of the obsolete database before removing it",
+  "List the schema fields of the analytics database",
+  "I want to seed the sample database with example articles",
+  "Remove the database named production logs",
+  "Close any databases that are idle to free up memory",
+  "delete the database that holds test articles",
+  "Retrieve the schema of the existing users database",
+  "does the build pipeline database already exist",
+  "Reload sample documents into the demo database after a reset",
+]
+
+[[method]]
+name    = "db_list"
+summary = "Every database"
+purposes = [
+  "The database list shows nothing after I created a new database",
+  "tell me the total count of databases on this instance",
+  "After restarting the server, the database list lost my production database",
+  "Enumerate all databases in the system",
+  "Find databases whose name starts with test",
+]
+
+[[method]]
+name    = "db_create"
+summary = "Atomic"
+purposes = [
+  "create a database called 'articles'",
+  "Create an empty database with no fields for a flexible schema",
+  "the database creation failed with invalid params",
+  "The creation of a database with a single text field failed with an unknown error",
+  "instantiate a users database that has name and age columns",
+]
+
+[[method]]
+name    = "db_delete"
+summary = "Removes the index"
+purposes = [
+  "how can I remove an index permanently?",
+  "I want to get rid of the old search index",
+  "destroy the index that contains last year logs",
+]
+
+[[method]]
+name    = "db_close"
+summary = "Commits buffered writes, frees RAM"
+purposes = [
+  "Close the database to release file descriptors",
+  "how do I force all buffered writes to disk for a database",
+  "my database holds onto RAM even after writes are done",
+  "save everything and reclaim memory from the database",
+]
+
+[[method]]
+name    = "db_info"
+summary = ""
+purposes = [
+  "retrieve metadata about the users database",
+  "The mydb database grew in size but still shows zero documents",
+  "get info on database 'production'",
+]
+
+[[method]]
+name    = "db_schema_get"
+summary = "Declaration order"
+purposes = [
+  "show the schema of database 'logs'",
+  "what fields are defined in my index?",
+  "why does the field list for my database look different now",
+  "I want to see the field definitions of a database",
+  "Retrieve the field definitions of database articles",
+]
+
+[[method]]
+name    = "db_seed_sample"
+summary = "Idempotent"
+purposes = [
+  "seed sample data into database 'demo'",
+  "show the easiest way to fill a database with sample records",
+  "seeding sample data fails with an invalid parameter error",
+  "I want to insert dummy records for testing",
+  "Populate the articles database with example documents",
+]

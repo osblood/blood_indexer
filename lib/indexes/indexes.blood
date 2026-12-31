@@ -1,0 +1,262 @@
+/// All indexes of the service, `<dir>/<name>` each.
+///
+/// Who works on an index holds a share of it, so that it does not close under them. To close or delete one waits for those
+/// who hold it, and who asks for it meanwhile waits too.
+namespace indexes
+
+/// So many are open at once, unless more have changes that are not committed or are worked on.
+pub const MOST_OPEN: u64 = 64
+
+/// `held`: somebody opens, closes or deletes it, and is the only one who may touch it.
+priv struct Entry { priv name: str, priv index: Vec<std.sync.Shared<fulltext.Index>>, priv used: u64, priv held: bool }
+priv struct State { priv all: Vec<Entry>, priv turn: u64 }
+
+pub struct Indexes { priv dir: str, priv settings: fulltext.Settings, priv state: std.sync.Mutex<State> }
+
+pub struct NotThere { pub name: str }
+pub struct Exists { pub name: str }
+
+/// An index and what it holds.
+pub struct Listed { pub name: str, pub docs: u64, pub bytes: u64 }
+
+/// Letters, digits and `_`, no capitals.
+pub fn is_name(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    !s.is_empty()
+}
+
+pub fn Indexes.new(dir: str, settings: fulltext.Settings) -> Indexes {
+    Indexes { dir: dir.clone(), settings: settings.clone(), state: std.sync.Mutex.new(State { all: std.Vec.new_linear(), turn: 0 }) }
+}
+
+priv fn Indexes.folder(a: Indexes, name: str) -> str { "${a.dir}/$name" }
+
+priv fn place(s: State, name: str) -> Option<u64> {
+    let all = s.all.view_linear()
+    for i in 0..all.len { if all[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn wait() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(1)) }
+
+priv fn give_back(move x: std.sync.Shared<fulltext.Index>) needs { std.sys.Fs } { std.sync.Shared.release_with(move x, { move x: fulltext.Index => fulltext.Index.close(move x) }) }
+
+priv enum Got { Index { index: std.sync.Shared<fulltext.Index> }, Wait, None }
+
+/// A share of an index, opened if need be. Give it back. `uses`: false for who only looks in passing, as the list does.
+priv fn Indexes.take(a: Indexes, name: str, uses: bool) -> std.sync.Shared<fulltext.Index> needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    while true {
+        let got: Got = a.state.with { mut s =>
+            s.turn += 1
+            let turn = s.turn
+            if place(s, name) is .Some(i) {
+                if s.all[i].held { .Wait } else { if uses { s.all[i].used = turn }; .Index { index: std.sync.Shared.share(s.all[i].index.view_linear()[0]) } }
+            } else if !fulltext.Index.is_there(a.folder(name)) { .None } else {
+                let x = std.sync.Shared.new(fulltext.Index.open(a.folder(name), a.settings)?)
+                let index = std.Vec.new_linear<std.sync.Shared<fulltext.Index>>()
+                index.push_linear(std.sync.Shared.share(x))
+                s.all.push_linear(Entry { name: name.clone(), index: move index, used: turn, held: false })
+                .Index { index: move x }
+            }
+        }
+        match move got {
+            .Index { index } => { a.make_room(name); return move index },
+            .None => fail NotThere { name: name.clone() },
+            .Wait => wait(),
+        }
+    }
+    fail NotThere { name: name.clone() }
+}
+
+/// Closes the ones that were used longest ago, when too many are open. One with changes, or that somebody works on, stays.
+priv fn Indexes.make_room(a: Indexes, besides: str) needs { std.sys.Fs } {
+    a.state.with { mut s =>
+        let tried: Set<str> = [besides.clone()]
+        while s.all.view_linear().len > MOST_OPEN {
+            let oldest: Option<u64> = .None
+            for i in 0..s.all.view_linear().len {
+                if s.all[i].held || tried.contains(s.all[i].name) { continue }
+                if oldest is .Some(o) { if s.all[o].used <= s.all[i].used { continue } }
+                oldest = .Some(i)
+            }
+            let Some(i) = oldest else { return () }
+            let _ = tried.insert(s.all[i].name.clone())
+            if close_free(mut s.all[i].index, true) { drop_entry(mut s, i) }
+        }
+    }
+}
+
+/// Closes an index that nobody else holds. False: somebody does, or `clean` was asked and it has changes; then it stays.
+priv fn close_free(mut index: Vec<std.sync.Shared<fulltext.Index>>, clean: bool) -> bool needs { std.sys.Fs } {
+    match move (try index.pop_linear()) {
+        .Err(_) => true,
+        .Ok(share) => match std.sync.Shared.try_unwrap(move share) {
+            .Err(share) => { index.push_linear(move share); false },
+            .Ok(x) => {
+                if clean && x.is_changed() { index.push_linear(std.sync.Shared.new(move x)); return false }
+                fulltext.Index.close(move x)
+                true
+            },
+        },
+    }
+}
+
+priv fn drop_entry(mut s: State, i: u64) needs { std.sys.Fs } {
+    match move (try s.all.swap_remove(i)) {
+        .Ok(e) => { let Entry { index, .. } = move e; index.drain_with({ move x: std.sync.Shared<fulltext.Index> => give_back(move x) }) },
+        .Err(_) => (),
+    }
+}
+
+/// From here on nobody else touches what this name has, until [[Indexes.let_go]]. True: it is open.
+priv fn Indexes.hold(a: Indexes, name: str) -> bool needs { std.tasks.Tasks } {
+    while true {
+        let got: Option<bool> = a.state.with { mut s =>
+            if place(s, name) is .Some(i) {
+                if s.all[i].held { .None } else { s.all[i].held = true; .Some(true) }
+            } else {
+                s.all.push_linear(Entry { name: name.clone(), index: std.Vec.new_linear(), used: s.turn, held: true })
+                .Some(false)
+            }
+        }
+        if got is .Some(open) { return open }
+        wait()
+    }
+    false
+}
+
+/// Open again for all, or, when it holds no index, not there any more.
+priv fn Indexes.let_go(a: Indexes, name: str) needs { std.sys.Fs } {
+    a.state.with { mut s =>
+        if place(s, name) is .Some(i) {
+            if s.all[i].index.view_linear().is_empty() { drop_entry(mut s, i) } else { s.all[i].held = false }
+        }
+    }
+}
+
+/// Waits until nobody else has it, and closes it. For who holds it.
+priv fn Indexes.close_held(a: Indexes, name: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    a.state.with { mut s => if place(s, name) is .Some(i) { for x in s.all[i].index.view_linear() { std.sync.Shared.with(x, { x: fulltext.Index => x.end_merges() }) } } }
+    while true {
+        if a.state.with({ mut s => match place(s, name) { .Some(i) => close_free(mut s.all[i].index, false), .None => true } }) { return () }
+        wait()
+    }
+}
+
+/// Works with an index.
+pub fn Indexes.with<R>(a: Indexes, name: str, work: fulltext.Index -> R) -> R needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    a.work_on(name, true, work)?
+}
+
+priv fn Indexes.work_on<R>(a: Indexes, name: str, uses: bool, work: fulltext.Index -> R) -> R needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    let x = a.take(name, uses)?
+    let r = std.sync.Shared.with(x, { x: fulltext.Index => work(x) })
+    give_back(move x)
+    r
+}
+
+/// Makes an index. What `fill` does is seen by all others at once; when it gives a fault nothing is left.
+pub fn Indexes.create(a: Indexes, name: str, schema: Vec<segments.Field>, fill: fulltext.Index -> Option<segments.Broken>) needs { std.sys.Fs, std.tasks.Tasks } fails { Exists, segments.Broken } {
+    let open = a.hold(name)
+    if open || fulltext.Index.is_there(a.folder(name)) { a.let_go(name); fail Exists { name: name.clone() } }
+    let made = try {
+        // Of one that was not made to the end.
+        if std.sys.Fs.exists(a.folder(name)) ?? false { std.sys.Fs.remove_tree(a.folder(name)) catch { e => fail segments.trouble(e, a.folder(name)) } }
+        let x = fulltext.Index.create(a.folder(name), schema, a.settings)?
+        if fill(x) is .Some(e) { let e = e.clone(); fulltext.Index.close(move x); fail e }
+        move x
+    }
+    match move made {
+        .Ok(x) => {
+            let one = std.Vec.new_linear<std.sync.Shared<fulltext.Index>>()
+            one.push_linear(std.sync.Shared.new(move x))
+            a.state.with { mut s => s.turn += 1; if place(s, name) is .Some(i) { std.mem.swap(mut s.all[i].index, mut one); s.all[i].used = s.turn } }
+            one.drain_with({ move x: std.sync.Shared<fulltext.Index> => give_back(move x) })
+            a.let_go(name)
+            a.make_room(name)
+        },
+        .Err(e) => { let _ = try std.sys.Fs.remove_tree(a.folder(name)); a.let_go(name); fail e },
+    }
+}
+
+/// Deletes an index with its files, when those who work on it are done.
+pub fn Indexes.delete(a: Indexes, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    let _ = a.hold(name)
+    let there = fulltext.Index.is_there(a.folder(name))
+    a.close_held(name)
+    let done = try { if there { std.sys.Fs.remove_tree(a.folder(name)) catch { e => fail segments.trouble(e, a.folder(name)) } } }
+    a.let_go(name)
+    done?
+    if !there { fail NotThere { name: name.clone() } }
+}
+
+/// Commits and closes. False: it was not open.
+pub fn Indexes.close_one(a: Indexes, name: str, now: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    let open = a.hold(name)
+    if !open { a.let_go(name); if fulltext.Index.is_there(a.folder(name)) { return false }; fail NotThere { name: name.clone() } }
+    // Beside the others: a commit can take long.
+    let x: Vec<std.sync.Shared<fulltext.Index>> = a.state.with { mut s =>
+        let one = std.Vec.new_linear<std.sync.Shared<fulltext.Index>>()
+        if place(s, name) is .Some(i) { one.push_linear(std.sync.Shared.share(s.all[i].index.view_linear()[0])) }
+        one
+    }
+    let fault: Option<segments.Broken> = .None
+    for i in x.view_linear() { std.sync.Shared.with(i, { x: fulltext.Index => let _: u64 = x.commit(now) catch { e => { fault = .Some(e); 0 } } }) }
+    x.drain_with({ move x: std.sync.Shared<fulltext.Index> => give_back(move x) })
+    if fault is .Some(e) { a.let_go(name); fail e.clone() }
+    a.close_held(name)
+    a.let_go(name)
+    true
+}
+
+/// Commits and closes all; what did not work comes back.
+pub fn Indexes.close_all(a: Indexes, now: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let faults: Vec<str> = []
+    for name in a.open_ones() {
+        let _: bool = a.close_one(name, now) catch { segments.Broken { text } => { faults.push("$name: $text"); false }, NotThere { .. } => false }
+    }
+    faults
+}
+
+pub fn Indexes.close(move a: Indexes) needs { std.sys.Fs } {
+    let Indexes { state, .. } = move a
+    let State { all, .. } = std.sync.Mutex.into_inner(move state)
+    all.drain_with({ move e: Entry => let Entry { index, .. } = move e; index.drain_with({ move x: std.sync.Shared<fulltext.Index> => give_back(move x) }) })
+}
+
+pub fn Indexes.open_ones(a: Indexes) -> Vec<str> { a.state.with { mut s => [e.name.clone() for e in s.all.view_linear() if !e.held] } }
+
+/// What an index holds; one that is not open stays closed.
+pub fn Indexes.info(a: Indexes, name: str) -> fulltext.Info needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    if a.open_ones().contains(name) { return a.work_on(name, false, { x => x.info() })? }
+    if !fulltext.Index.is_there(a.folder(name)) { fail NotThere { name: name.clone() } }
+    fulltext.Index.look(a.folder(name))?
+}
+
+/// All of them in order; one that cannot be read has zeros.
+pub fn Indexes.list(a: Indexes) -> Vec<Listed> needs { std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(a.dir) catch { _ => return [] } { if e.kind is .Dir && is_name(e.name) && fulltext.Index.is_there(a.folder(e.name)) { names.push(e.name.clone()) } }
+    names.sort()
+    let all: Vec<Listed> = []
+    for n in names {
+        let i: fulltext.Info = a.info(n) catch { NotThere { .. } => continue, segments.Broken { .. } => fulltext.Info { docs: 0, bytes: 0 } }
+        all.push(Listed { name: n.clone(), docs: i.docs, bytes: i.bytes })
+    }
+    all
+}
+
+/// Merges what there is to merge in the ones that are open. Gives what did not work.
+pub fn Indexes.merge(a: Indexes, now: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let faults: Vec<str> = []
+    for name in a.open_ones() {
+        let more = true
+        while more {
+            // An index that was closed meanwhile is not opened again for this.
+            if !a.open_ones().contains(name) { break }
+            let r: Result<bool, segments.Broken> = a.work_on(name, false, { x => try { x.merge(now)? } }) catch { NotThere { .. } => break, segments.Broken { text } => { faults.push("$name: $text"); break } }
+            match r { .Ok(m) => more = m, .Err(e) => { faults.push("$name: ${e.text}"); more = false } }
+        }
+    }
+    faults
+}

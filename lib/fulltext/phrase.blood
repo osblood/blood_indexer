@@ -1,0 +1,166 @@
+/// Words that stand one after the other. How often a phrase is in a document, also when its words may be moved, is counted as
+/// Tantivy counts it (`phrase_scorer.rs`, MIT, see NOTICE), with what that counts wrong: the count is in the score.
+namespace fulltext
+
+priv fn phrase_of(s: segments.Segment, field: u64, all: Vec<(u32, Vec<u8>)>, slop: u32, weight: f32) -> Node {
+    let found: Vec<(u32, u32, segments.List)> = []
+    let furthest: u32 = 0
+    for (at, w) in all {
+        let Some(l) = s.find(field.to_u32(), w.view_of()) else { return nothing() }
+        found.push((at, l.df, l))
+        if at > furthest { furthest = at }
+    }
+    // The rarest first; it leads.
+    found.sort_by({ a, b => a.1.cmp(b.1) })
+    let p = Words { all: [], places: [], shifts: [], slop, weight, count: 0, left: [], right: [], slops: [], next: [], next_slops: [] }
+    for (at, _, l) in found {
+        p.all.push(word_of(l, s, field, 0.0, true))
+        p.places.push(l.places(s.data()))
+        p.shifts.push(furthest - at)
+    }
+    let n = Node { shape: .Phrase, doc: 0, docs: s.docs }
+    n.phrase.push(move p)
+    n
+}
+
+/// From where the first word stands to the first document that has all of them.
+priv fn align_words(mut all: Vec<Word>, d: [u8]) -> u32 {
+    let doc = all[0].c.doc
+    let i: u64 = 1
+    while i < all.len() && doc != NO_DOC {
+        let x = all[i].c.seek(d, doc)
+        if x == doc { i += 1; continue }
+        doc = all[0].c.seek(d, x)
+        i = 1
+    }
+    doc
+}
+
+/// From `doc`, which has all the words, to the first one that has the phrase.
+priv fn fit_phrase(mut p: Words, d: [u8], doc: u32) -> u32 {
+    let at = doc
+    while at != NO_DOC {
+        p.count = count_phrase(mut p, d)
+        if p.count > 0 { return at }
+        let _ = p.all[0].c.next(d)
+        at = align_words(mut p.all, d)
+    }
+    NO_DOC
+}
+
+priv fn read_places(mut p: Words, d: [u8], i: u64, mut out: Vec<u32>) {
+    let from = p.all[i].c.place_number(d)
+    let n = p.all[i].c.count(d)
+    p.places[i].read(d, from, n, p.shifts[i], mut out)
+}
+
+priv fn count_phrase(mut p: Words, d: [u8]) -> u32 {
+    let (left, right): (Vec<u32>, Vec<u32>) = ([], [])
+    std.mem.swap(mut left, mut p.left)
+    std.mem.swap(mut right, mut p.right)
+    read_places(mut p, d, 0, mut left)
+    p.slops.clear()
+    let last = p.all.len() - 1
+    let n: u32 = 0
+    for i in 1..last + 1 {
+        read_places(mut p, d, i, mut right)
+        if p.slop == 0 { n = if i == last { common(left, right) } else { keep_common(mut left, right) } }
+        else if last == 1 { n = near_pairs(left, right, p.slop) }
+        else {
+            n = carry_slop(left, p.slops, right, p.slop, mut p.next, mut p.next_slops)
+            if i < last { std.mem.swap(mut left, mut p.next); std.mem.swap(mut p.slops, mut p.next_slops) }
+        }
+        if i < last && left.is_empty() { n = 0; break }
+    }
+    std.mem.swap(mut left, mut p.left)
+    std.mem.swap(mut right, mut p.right)
+    n
+}
+
+priv fn common(a: Vec<u32>, b: Vec<u32>) -> u32 {
+    let (i, j, n): (u64, u64, u32) = (0, 0, 0)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j])
+        if x == y { n += 1; i += 1; j += 1 } else if x < y { i += 1 } else { j += 1 }
+    }
+    n
+}
+
+priv fn keep_common(mut a: Vec<u32>, b: Vec<u32>) -> u32 {
+    let (i, j, n): (u64, u64, u64) = (0, 0, 0)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j])
+        if x == y { a[n] = x; n += 1; i += 1; j += 1 } else if x < y { i += 1 } else { j += 1 }
+    }
+    a.truncate(n)
+    n.to_u32()
+}
+
+@inline
+priv fn apart(a: u32, b: u32) -> u32 { if a < b { b - a } else { a - b } }
+
+/// Two words: pairs of places that are not further apart than `slop`.
+priv fn near_pairs(a: Vec<u32>, b: Vec<u32>, slop: u32) -> u32 {
+    let (i, j, n): (u64, u64, u32) = (0, 0, 0)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j])
+        if apart(x, y) <= slop {
+            // The next one can be nearer.
+            while i + 1 < a.len() && a[i + 1] <= y { i += 1 }
+            n += 1
+            i += 1
+            j += 1
+        } else if x < y { i += 1 } else { j += 1 }
+    }
+    n
+}
+
+priv fn keep(slop: u32, place: u32, mut places: Vec<u32>, mut slops: Vec<u32>) {
+    // It is kept in one byte there.
+    let s = slop & 0xff
+    let n = places.len()
+    if n > 0 && places[n - 1] == place { if s < slops[n - 1] { slops[n - 1] = s } } else { places.push(place); slops.push(s) }
+}
+
+/// Three words or more: what was moved so far goes along with each place. Gives the count; the places for the next word are in
+/// `places` and `slops`.
+priv fn carry_slop(a: Vec<u32>, before: Vec<u32>, b: Vec<u32>, most: u32, mut places: Vec<u32>, mut slops: Vec<u32>) -> u32 {
+    places.clear()
+    slops.clear()
+    if a.is_empty() || b.is_empty() { return 0 }
+    let (i, j, n): (u64, u64, u32) = (0, 0, 0)
+    while true {
+        let (x, y) = (a[i], b[j])
+        let far = if i < before.len() { before[i] } else { 0 }
+        let all = far + apart(x, y)
+        if all <= most {
+            let from_a = x < y
+            let (small, large) = if from_a { (x, y) } else { (y, x) }
+            let k = if from_a { i } else { j }
+            let size = if from_a { a.len() } else { b.len() }
+            keep(all, small, mut places, mut slops)
+            while k + 1 < size {
+                let next = if from_a { a[k + 1] } else { b[k + 1] }
+                if next > large { break }
+                k += 1
+                all = far + apart(next, large)
+                keep(all, next, mut places, mut slops)
+            }
+            keep(all, large, mut places, mut slops)
+            n += 1
+            i += 1
+            j += 1
+        } else if x < y { i += 1 } else { j += 1 }
+        if i >= a.len() {
+            let (x, far) = (a[a.len() - 1], if before.is_empty() { 0 } else { before[before.len() - 1] })
+            for m in j..b.len() { let s = apart(x, b[m]) + far; if s <= most { keep(s, b[m], mut places, mut slops) } }
+            break
+        }
+        if j >= b.len() {
+            let y = b[b.len() - 1]
+            for m in i..a.len() { let s = apart(a[m], y) + (if m < before.len() { before[m] } else { 0 }); if s <= most { keep(s, a[m], mut places, mut slops) } }
+            break
+        }
+    }
+    n
+}

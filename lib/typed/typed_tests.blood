@@ -1,0 +1,50 @@
+namespace typed
+
+test "numbers as Rust reads them" {
+    assert u64_of("+5") == .Some(5) && u64_of("-5") is .None && u64_of("") is .None && u64_of("+") is .None && u64_of("++5") is .None && u64_of(" 5") is .None
+    assert u64_of("18446744073709551615") == .Some(18446744073709551615) && u64_of("18446744073709551616") is .None && u64_of("0_1") is .None
+    assert i64_of("-9223372036854775808") is .Some(_) && i64_of("+-1") is .None && i64_of("007") == .Some(7)
+    for (s, x) in [("1", 1.0f64), ("1.", 1.0), (".5", 0.5), ("-1.5e3", -1500.0), ("+2E-1", 0.2), ("inf", 1.0 / 0.0), ("-Infinity", -1.0 / 0.0)] { assert f64_of(s) == .Some(x) }
+    for s in ["", ".", "e5", "1e", "1e+", "0x1", "1 ", "1_0", "--1", "in"] { assert f64_of(s) is .None }
+}
+
+test "numbers as serde_json writes them" {
+    for (x, s) in [(1.0f64, "1.0"), (0.1, "0.1"), (-250.5, "-250.5"), (0.0, "0.0"), (-0.0, "-0.0"), (1e15, "1000000000000000.0"), (1e16, "1e+16"), (123456789012345680.0, "1.2345678901234568e+17"),
+        (0.00001, "0.00001"), (0.000001, "1e-6"), (1.5e-7, "1.5e-7"), (1.7976931348623157e308, "1.7976931348623157e+308"), (100.25, "100.25"), (5e-324, "5e-324")] {
+        assert f64_text(x) == .Some(s.clone())
+    }
+    assert f64_text(1.0 / 0.0) is .None
+}
+
+test "dates" {
+    for (s, t) in [("2024-01-02T03:04:05Z", "2024-01-02 3:04:05.0 +00:00:00"), ("2024-02-29 23:59:59.250+01:30", "2024-02-29 22:29:59.25 +00:00:00"),
+        ("1969-12-31t23:59:59.999999z", "1969-12-31 23:59:59.999999 +00:00:00"), ("0001-01-01T00:00:00Z", "0001-01-01 0:00:00.0 +00:00:00")] {
+        let v = value_of(segments.Field { name: "d", kind: .Date }, s)?
+        assert text_of(v) == t
+    }
+    for s in ["2024-02-30T00:00:00Z", "2024-01-02T03:04:05", "2024-01-02", "2024-13-02T03:04:05Z", "2024-01-02T24:04:05Z", "2024-01-02T03:04:05.Z", "2024-01-02T03:04:05+0100", "2024-01-02x03:04:05Z", "2024-01-02T03:04:05Zz"] {
+        assert moment_of(s, false) is .None
+    }
+}
+
+test "a JSON object" {
+    let v = read_json("{\"b\": [1, 2.0, \"Hello World\", null], \"a\": {\"x\": true, \"when\": \"2024-01-02T03:04:05Z\"}, \"b\\n\": -0, \"a\": {\"y\":\"q\\\"\\u0001\"}}", .Default, true) ?? segments.Value.Bool { yes: false }
+    assert text_of(v) == "{\"a\":{\"y\":\"q\\\"\\u0001\"},\"b\":[1,2.0,\"Hello World\",null],\"b\\n\":-0.0}"
+    match v {
+        .Json { words, .. } => {
+            assert words.contains(std.bytes.of_str("a\u{1}y\u{0}sq"))
+            assert words.contains(std.bytes.of_str("b\u{0}shello"))
+            assert words.len() == 6
+        },
+        _ => { assert false },
+    }
+    for s in ["[]", "1", "{", "{}x", "{\"a\":1e999}", "", "{'a':1}", "{\"a\":01}"] { assert read_json(s, .Raw, true) is .None }
+    assert read_json("{} ", .Raw, true) is .Some(_)
+}
+
+test "addresses" {
+    let f = segments.Field { name: "ip", kind: .Ip }
+    assert word_of(f, "1.2.3.4")? == word_of(f, "::ffff:1.2.3.4")?
+    let bad: Option<Vec<u8>> = try word_of(f, "1.2.3")
+    assert bad is .None
+}

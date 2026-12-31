@@ -1,0 +1,46 @@
+# hero_indexer.docs — query model (1-level nesting max; scalar values sent as text)
+
+# all=match all; term=exact; range=gt|gte/lt|lte
+LeafType =
+    "all"
+  | "match"
+  | "term"
+  | "phrase"
+  | "fuzzy"
+  | "range"
+  | "regex"
+  | "prefix"
+
+# Fields read by type: all=() | match=(field,value,boost) | term/regex/prefix=(field,value) | phrase=(field,value,slop) | fuzzy=(field,value,distance,prefix) | range=(field,gt|gte,lt|lte)
+QueryLeaf = {
+  type:      LeafType
+  field?:    str      # ?=all
+  value?:    str      # text/term; ?=none
+  boost?:    f32      # ?=1.0 (no boost)
+  slop?:     u32      # phrase word gap; ?=0 (exact)
+  distance?: u8       # fuzzy edit distance; ?=1
+  prefix?:   bool     # fuzzy: match prefix; ?=false
+  gt?:       str      # range > (numeric/date as text); ?=unbounded
+  gte?:      str      # range >=; ?=unbounded
+  lt?:       str      # range <; ?=unbounded
+  lte?:      str      # range <=; ?=unbounded
+}
+
+# 1-level leaf composition; ?=empty list
+BoolQuery = {
+  must?:     [QueryLeaf] # AND
+  should?:   [QueryLeaf] # OR / scoring
+  must_not?: [QueryLeaf] # NOT
+}
+
+BoostQuery = {
+  query:  QueryLeaf
+  boost?: f32       # score multiplier
+}
+
+# Provide one shape (eval order: boost → boolean → leaf → match-all)
+QuerySpec = {
+  leaf?:    QueryLeaf
+  boolean?: BoolQuery
+  boost?:   BoostQuery
+}

@@ -1,0 +1,97 @@
+/// Whole numbers in few bits: 128 at a time, four side by side, so that four are unpacked in one step.
+namespace segments
+
+pub const BLOCK: u64 = 128
+
+/// How many bits the largest of them needs; 0 when all are 0.
+priv fn width_of(xs: [u32]) -> u32 {
+    let all: u32 = 0
+    for x in xs { all |= x }
+    32 - all.leading_zeros()
+}
+
+/// The bytes of 128 numbers of `bits` bits.
+@inline
+priv fn packed_size(bits: u32) -> u64 { bits.to_u64() * 16 }
+
+@overflow(wrap)
+priv fn pack(xs: [u32], bits: u32, mut out: Vec<u8>) {
+    if bits == 0 { return () }
+    let b = bits.to_u64()
+    let words: [u32; 128] = [0; 128]
+    for r in 0..32 {
+        let at = r * b
+        let (w, s) = ((at >> 5) * 4, (at & 31).to_u32())
+        for l in 0..4 {
+            let x = xs[r * 4 + l]
+            words[w + l] |= x << s
+            if s + bits > 32 { words[w + 4 + l] |= x >> (32 - s) }
+        }
+    }
+    for i in 0..b * 4 { out.push_u32_le(words[i]) }
+}
+
+@overflow(wrap)
+priv fn unpack(d: [u8], at: u64, bits: u32, mut out: [u32]) {
+    if bits == 0 { for i in 0..128 { out[i] = 0 }; return () }
+    let from = d[at..at + packed_size(bits)]
+    let mask = std.simd.u32x4.splat(if bits == 32 { 0xffffffff } else { (1u32 << bits) - 1 })
+    let (w, s): (u64, u32) = (0, 0)
+    for r in 0..32 {
+        let x = std.simd.u32x4.load(from, w) >> std.simd.u32x4.splat(s)
+        s += bits
+        if s >= 32 {
+            s -= 32
+            w += 16
+            if s > 0 { x = x | (std.simd.u32x4.load(from, w) << std.simd.u32x4.splat(bits - s)) }
+        }
+        std.simd.u32x4.store_slice(x & mask, mut out, r * 4)
+    }
+}
+
+// ---- numbers of as many bytes as they need
+
+priv fn put_var(mut out: Vec<u8>, x: u64) {
+    let n = x
+    while n >= 128 { out.push((n & 127).to_u8() | 128); n >>= 7 }
+    out.push(n.to_u8())
+}
+
+@inline
+priv fn take_var(d: [u8], mut at: u64) -> u64 {
+    let c = d[at]
+    at += 1
+    if c < 128 { return c.to_u64() }
+    let (n, s): (u64, u64) = ((c & 127).to_u64(), 7)
+    while true {
+        let c = d[at]
+        at += 1
+        n |= (c & 127).to_u64() << s
+        if c < 128 { break }
+        s += 7
+    }
+    n
+}
+
+test "what is packed comes out again" {
+    for bits in 0..33 {
+        let b = bits.to_u32()
+        let xs: Vec<u32> = [((std.hash.mix64(i + 77) & 0xffffffff) >> (32 - bits)).to_u32() for i in 0..128]
+        let out: Vec<u8> = [9]
+        pack(xs.view_of(), b, mut out)
+        assert out.len() == 1 + packed_size(b)
+        let back: Vec<u32> = std.Vec.filled(128, 7u32)
+        unpack(out.view_of(), 1, b, mut back.view_of_mut())
+        assert back == xs
+    }
+    assert width_of([0, 0]) == 0 && width_of([1, 0]) == 1 && width_of([255, 256]) == 9
+}
+
+test "numbers of many sizes" {
+    let out: Vec<u8> = []
+    let all: [u64; 7] = [0, 1, 127, 128, 300, 1_000_000_007, 0xffffffffffffffff]
+    for x in all { put_var(mut out, x) }
+    let at: u64 = 0
+    for x in all { assert take_var(out.view_of(), mut at) == x }
+    assert at == out.len()
+}

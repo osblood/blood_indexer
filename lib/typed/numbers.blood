@@ -1,0 +1,126 @@
+/// Numbers and dates as text.
+namespace typed
+
+/// A number without a sign, or with a plus.
+pub fn u64_of(s: str) -> Option<u64> { (try std.num.parse_u64(without_plus(s))).ok() }
+pub fn i64_of(s: str) -> Option<i64> { (try std.num.parse_i64(without_plus(s))).ok() }
+
+/// One plus goes, if a digit follows.
+priv fn without_plus(s: str) -> str { if s.len() > 1 && s.byte(0) == '+' && is_digit(s.byte(1)) { s[1..].clone() } else { s.clone() } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `1`, `-1.5e3`, `.5`, `1.`, `inf`, `infinity` and `nan` in any case.
+pub fn f64_of(s: str) -> Option<f64> {
+    let (sign, rest): (f64, str) = if s.starts_with("-") { (-1.0, s[1..].clone()) } else if s.starts_with("+") { (1.0, s[1..].clone()) } else { (1.0, s.clone()) }
+    let low = std.text.lower(rest)
+    if low == "inf" || low == "infinity" { return .Some(sign / 0.0) }
+    if low == "nan" { return .Some(0.0 / 0.0) }
+    let (i, digits, before): (u64, u64, u64) = (0, 0, 0)
+    while i < low.len() && is_digit(low.byte(i)) { i += 1; digits += 1 }
+    before = digits
+    let end = i
+    if i < low.len() && low.byte(i) == '.' {
+        i += 1
+        while i < low.len() && is_digit(low.byte(i)) { i += 1; digits += 1 }
+        end = i
+    }
+    if digits == 0 { return .None }
+    if i < low.len() {
+        if low.byte(i) != 'e' { return .None }
+        i += 1
+        if i < low.len() && (low.byte(i) == '+' || low.byte(i) == '-') { i += 1 }
+        if i == low.len() { return .None }
+        while i < low.len() { if !is_digit(low.byte(i)) { return .None }; i += 1 }
+    }
+    // With a digit on both sides of the point.
+    let whole = "${if before == 0 { "0" } else { "" }}${low[0..end]}${if digits == before && end > before { "0" } else { "" }}${low[end..]}"
+    match try std.num.parse_f64(whole) { .Ok(x) => .Some(sign * x), .Err(_) => .None }
+}
+
+/// As serde_json writes it: always with a point or an exponent, and an exponent outside 0.00001 to 10^16. None: not a number
+/// that JSON has.
+pub fn f64_text(x: f64) -> Option<str> {
+    if !std.f64.is_finite(x) { return .None }
+    let short: str = ""
+    std.text.push_f64_shortest(mut short, x)
+    let sign = if short.starts_with("-") { "-" } else { "" }
+    let (digits, point, power, seen_point): (str, i64, i64, bool) = ("", 0, 0, false)
+    for i in sign.len()..short.len() {
+        let c = short.byte(i)
+        if c == '.' { seen_point = true; continue }
+        if c == 'e' || c == 'E' { power = i64_of(short[i + 1..]) ?? 0; break }
+        // `point`: how many digits stand before the point, below zero for zeros behind it.
+        if c == '0' && digits.is_empty() { if seen_point { point -= 1 }; continue }
+        digits.push(short[i..i + 1])
+        if !seen_point { point += 1 }
+    }
+    if digits.is_empty() { return .Some("${sign}0.0") }
+    point += power
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    digits = digits[0..n].clone()
+    if point > 0 && point <= 16 {
+        let p = point.to_u64()
+        if p >= n { return .Some("$sign$digits${"0".repeat(p - n)}.0") }
+        return .Some("$sign${digits[0..p]}.${digits[p..]}")
+    }
+    if point > -5 && point <= 0 { return .Some("${sign}0.${"0".repeat((0 - point).to_u64())}$digits") }
+    let tail = if n > 1 { ".${digits[1..]}" } else { "" }
+    .Some("$sign${digits[0..1]}${tail}e${if point > 0 { "+" } else { "" }}${point - 1}")
+}
+
+/// A moment: seconds since 1970, and billionths of a second.
+@derive(Copy, Eq)
+pub struct Moment { pub seconds: i64, pub nanos: u32 }
+
+priv fn two(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len() || !is_digit(s.byte(at)) || !is_digit(s.byte(at + 1)) { return .None }
+    .Some((s.byte(at) - '0').to_u64() * 10 + (s.byte(at + 1) - '0').to_u64())
+}
+
+/// A date as RFC 3339 writes it: `2026-01-31T12:00:00.5+01:00`. `loose`: whatever stands between the day and the hour.
+pub fn moment_of(s: str, loose: bool) -> Option<Moment> {
+    if s.len() < 20 { return .None }
+    if two(s, 0) is .None || two(s, 2) is .None || two(s, 5) is .None || two(s, 8) is .None { return .None }
+    let (Some(hour), Some(minute), Some(second)) = (two(s, 11), two(s, 14), two(s, 17)) else { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let between = s.byte(10)
+    if !loose && between != 'T' && between != 't' && between != ' ' { return .None }
+    if hour > 23 || minute > 59 || second > (if loose { 59 } else { 60 }) { return .None }
+    let date = std.time.parse_date(s[0..10]) catch { _ => return .None }
+    let at: u64 = 19
+    let nanos: u32 = 0
+    if s.byte(at) == '.' {
+        at += 1
+        let (from, worth): (u64, u32) = (at, 100_000_000)
+        while at < s.len() && is_digit(s.byte(at)) { nanos += (s.byte(at) - '0').to_u32() * worth; worth /= 10; at += 1 }
+        if at == from { return .None }
+    }
+    if at >= s.len() { return .None }
+    let ahead: i64 = 0
+    if s.byte(at) == 'Z' || s.byte(at) == 'z' { if at + 1 != s.len() { return .None } } else {
+        if (s.byte(at) != '+' && s.byte(at) != '-') || at + 6 != s.len() || s.byte(at + 3) != ':' { return .None }
+        let (Some(h), Some(m)) = (two(s, at + 1), two(s, at + 4)) else { return .None }
+        if h > 23 || m > 59 { return .None }
+        ahead = (h * 3600 + m * 60).to_i64()
+        if s.byte(at) == '-' { ahead = 0 - ahead }
+    }
+    .Some(Moment { seconds: std.time.days_from_civil(date) * 86400 + (hour * 3600 + minute * 60 + second).to_i64() - ahead, nanos })
+}
+
+priv fn padded(n: u64, width: u64) -> str { let s = "$n"; if s.len() < width { "${"0".repeat(width - s.len())}$s" } else { s } }
+
+/// Rounds down, also below zero.
+pub fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+
+/// `2026-01-31 9:05:00.25 +00:00:00`, as the Rust library `time` shows it.
+pub fn moment_text(m: Moment) -> str {
+    let day = floor_div(m.seconds, 86400)
+    let s = (m.seconds - day * 86400).to_u64()
+    let date = std.time.format_date(std.time.civil_from_days(day))
+    let part = padded(m.nanos.to_u64(), 9)
+    let n = part.len()
+    while n > 1 && part.byte(n - 1) == '0' { n -= 1 }
+    "$date ${s / 3600}:${padded(s / 60 % 60, 2)}:${padded(s % 60, 2)}.${part[0..n]} +00:00:00"
+}

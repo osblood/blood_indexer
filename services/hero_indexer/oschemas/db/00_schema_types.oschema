@@ -1,0 +1,40 @@
+# hero_indexer.db — field types, schema fields, errors (names normalized to [a-z0-9_])
+
+# str=exact key; date=RFC 3339; bytes=non-text/unsettable; json=JSON text; bool="true"|"false"
+FieldType = "text" | "str" | "u64" | "i64" | "f64" | "date" | "bytes" | "json" | "bool" | "ip"
+
+# Omitted bools default false
+SchemaFieldDef = {
+  name:       str       # non-empty, not starting with `-`, unique in db
+  field_type: FieldType
+  stored:     bool      # returned in search hits
+  indexed:    bool      # searchable
+  fast:       bool      # columnar range field
+  tokenizer:  str       # text/json only: ""="default", "raw"=untokenized (stored as str)
+}
+
+# Field as stored on disk
+SchemaField = {
+  name:       str
+  field_type: FieldType # text indexed raw reads as str
+  stored:     bool
+  indexed:    bool
+  fast:       bool
+}
+
+# JSON-RPC -32002
+NotFound = {
+  db:      str # as sent
+  message: str
+}
+
+# JSON-RPC -32602
+InvalidParams = {
+  message: str
+}
+
+# JSON-RPC -32000
+AlreadyExists = {
+  db:      str # as sent
+  message: str
+}

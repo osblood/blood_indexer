@@ -1,0 +1,195 @@
+/// The indexes, as the methods see them. All that a method does with an index is one piece of work on one share of it, so
+/// an index that is deleted and made again with another schema meanwhile cannot come in between.
+namespace indexer.engine
+
+pub shareable service Engine {
+    fn list() -> Vec<indexes.Listed>
+    fn create(asked: str, fields: Vec<indexer.db.SchemaFieldDef>) -> indexer.db.DbInfo fails { rpcbin.Fault }
+    fn sample(asked: str) -> indexer.db.DbInfo fails { rpcbin.Fault }
+    fn delete(asked: str) fails { rpcbin.Fault }
+    /// False: it was closed.
+    fn close(asked: str) -> bool fails { rpcbin.Fault }
+    fn info(asked: str) -> indexer.db.DbInfo fails { rpcbin.Fault }
+    fn schema(asked: str) -> Vec<indexer.db.SchemaField> fails { rpcbin.Fault }
+    /// All documents or none. `one`: a refusal does not say which.
+    fn add(asked: str, documents: Vec<indexer.docs.Document>, one: bool) -> u64 fails { rpcbin.Fault }
+    fn remove(asked: str, field: str, value: str) fails { rpcbin.Fault }
+    fn replace(req: indexer.docs.DocUpsertReq) -> u64 fails { rpcbin.Fault }
+    fn commit(asked: str) -> u64 fails { rpcbin.Fault }
+    fn search(req: indexer.docs.DocSearchReq) -> indexer.docs.DocSearchResult fails { rpcbin.Fault }
+    fn count(req: indexer.docs.DocCountReq) -> u64 fails { rpcbin.Fault }
+    fn seconds() -> u64
+    /// The program ends a moment after this, so that the answer goes out first.
+    fn stop()
+}
+
+// ---- faults
+
+pub fn invalid(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 6, code: -32602, text: text.clone() } }
+/// The service itself failed. It says so in its log too: the caller can only pass it on.
+priv fn failed(what: str, name: str, text: str) -> rpcbin.Fault needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${indexer.NAME}: $what failed on $name: $text")
+    rpcbin.Fault { status: 1, code: -32603, text: "Index error: $text" }
+}
+priv fn not_there(name: str) -> rpcbin.Fault { rpcbin.Fault { status: 5, code: -32002, text: "no database '$name'" } }
+
+pub fn admin_only() needs { rpcbin.Caller } fails { rpcbin.Fault } {
+    let who = rpcbin.Caller.who()
+    if !who.box && !who.admin { fail rpcbin.Fault { status: 4, code: -32054, text: "indexer.admin: admin only — the box itself, or a user on its admin list" } }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn name_of(asked: str) -> str fails { rpcbin.Fault } { indexer.documents.name_of(asked) catch { indexer.asked.No { text } => fail invalid(text) } }
+
+/// What can go wrong with a piece of work, as one thing that a closure can give back.
+priv enum Bad { No { text: str }, Refused { text: str }, Broken { text: str } }
+
+priv fn refused(text: str, unreadable: bool) -> Bad { if unreadable { .No { text: "Index error: $text" } } else { .Refused { text: text.clone() } } }
+
+/// Does a piece of work on an index.
+priv fn on<R>(all: indexes.Indexes, what: str, asked: str, work: fulltext.Index -> Result<R, Bad>) -> R needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let name = name_of(asked)?
+    let r: Result<R, Bad> = all.with(name, { x => work(x) }) catch {
+        indexes.NotThere { .. } => fail not_there(name),
+        segments.Broken { text } => fail failed(what, name, text),
+    }
+    match move r {
+        .Ok(v) => move v,
+        .Err(.No { text }) => fail invalid(text),
+        .Err(.Refused { text }) => fail rpcbin.Fault { status: 1, code: -32603, text },
+        .Err(.Broken { text }) => fail failed(what, name, text),
+    }
+}
+
+priv fn look(all: indexes.Indexes, asked: str) -> indexer.db.DbInfo needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let i: fulltext.Info = on(all, "db_info", asked, { x => .Ok(x.info()) })?
+    indexer.db.DbInfo { db: name_of(asked)?, doc_count: i.docs, size_bytes: i.bytes }
+}
+
+priv const SAMPLES: [(str, str, str); 5] = [
+    ("1", "Getting Started with Hero Indexer", "Hero Indexer is a full-text search server powered by Tantivy."),
+    ("2", "Full-Text Search Basics", "Full-text search allows you to find documents by matching words and phrases."),
+    ("3", "Schema Design Guide", "A good schema defines the fields your documents will contain."),
+    ("4", "Query Types Overview", "Hero Indexer supports several query types: all, match, term, phrase, fuzzy, range, regex and prefix."),
+    ("5", "Document Management", "Documents can be added individually with doc_add or in batches with doc_add_batch."),
+]
+
+priv fn sample_schema() -> Vec<segments.Field> {
+    [segments.Field { name: "id", kind: .Text, stored: true, indexed: true },
+     segments.Field { name: "title", kind: .Text, cutter: .Default, places: true, stored: true, indexed: true },
+     segments.Field { name: "body", kind: .Text, cutter: .Default, places: true, stored: true, indexed: true }]
+}
+
+priv fn sample_docs() -> Vec<segments.Doc> { [segments.Doc { values: [(0, .Text { text: id.clone() }), (1, .Text { text: title.clone() }), (2, .Text { text: body.clone() })] } for (id, title, body) in SAMPLES] }
+
+/// How many hits a page has when nobody says it.
+priv const PAGE: u64 = 10
+
+pub layer Engine.Here(all: indexes.Indexes, begin: u64, end: std.sync.Atomic<bool>): Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn list() -> Vec<indexes.Listed> { all.list() }
+
+    fn create(asked: str, fields: Vec<indexer.db.SchemaFieldDef>) -> indexer.db.DbInfo fails { rpcbin.Fault } {
+        let name = name_of(asked)?
+        let schema: Vec<segments.Field> = indexer.documents.schema_of(name, fields) catch { indexer.asked.No { text } => fail invalid(text) }
+        all.create(name, schema, { _ => .None }) catch {
+            indexes.Exists { .. } => fail rpcbin.Fault { status: 1, code: -32000, text: "database '$name' already exists" },
+            segments.Broken { text } => fail failed("db_create", name, text),
+        }
+        look(all, asked)?
+    }
+
+    fn sample(asked: str) -> indexer.db.DbInfo fails { rpcbin.Fault } {
+        let name = name_of(asked)?
+        all.create(name, sample_schema(), { x =>
+            let r: Result<u64, segments.Broken> = try { let _ = x.add(sample_docs())?; x.commit(now_ms())? }
+            match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+        }) catch { indexes.Exists { .. } => return look(all, asked)?, segments.Broken { text } => fail failed("db_seed_sample", name, text) }
+        look(all, asked)?
+    }
+
+    fn delete(asked: str) fails { rpcbin.Fault } {
+        let name = name_of(asked)?
+        all.delete(name) catch { indexes.NotThere { .. } => fail not_there(name), segments.Broken { text } => fail failed("db_delete", name, text) }
+    }
+
+    fn close(asked: str) -> bool fails { rpcbin.Fault } {
+        let name = name_of(asked)?
+        all.close_one(name, now_ms()) catch { indexes.NotThere { .. } => fail not_there(name), segments.Broken { text } => fail failed("db_close", name, text) }
+    }
+
+    fn info(asked: str) -> indexer.db.DbInfo fails { rpcbin.Fault } {
+        look(all, asked)?
+    }
+
+    fn schema(asked: str) -> Vec<indexer.db.SchemaField> fails { rpcbin.Fault } { on(all, "db_schema_get", asked, { x => .Ok(indexer.documents.schema_back(x.schema())) })? }
+
+    fn add(asked: str, documents: Vec<indexer.docs.Document>, one: bool) -> u64 fails { rpcbin.Fault } {
+        on(all, "add document", asked, { x =>
+            let docs: Vec<segments.Doc> = []
+            for i in 0..documents.len() {
+                docs.push(indexer.documents.doc_of(x.schema(), documents[i]) catch { indexer.asked.No { text } => return .Err(.No { text: if one { text } else { "documents[$i]: $text" } }) })
+            }
+            if docs.is_empty() { return .Ok(0) }
+            match try x.add(docs) { .Ok(n) => .Ok(n), .Err(e) => .Err(.Broken { text: e.text.clone() }) }
+        })?
+    }
+
+    fn remove(asked: str, field: str, value: str) fails { rpcbin.Fault } {
+        let _: u64 = on(all, "delete document", asked, { x =>
+            let (n, word) = indexer.documents.key_of(x.schema(), field, value) catch { indexer.asked.No { text } => return .Err(.No { text }) }
+            .Ok(x.remove(n, word))
+        })?
+    }
+
+    fn replace(req: indexer.docs.DocUpsertReq) -> u64 fails { rpcbin.Fault } {
+        on(all, "upsert document", req.db, { x =>
+            let r: Result<(u32, Vec<u8>, segments.Doc), indexer.asked.No> = try {
+                let (n, word) = indexer.documents.key_of(x.schema(), req.field, req.value)?
+                indexer.documents.check_key(x.schema(), req.field, word, req.document)?
+                (n, word, indexer.documents.doc_of(x.schema(), req.document)?)
+            }
+            match r {
+                .Err(e) => .Err(.No { text: e.text.clone() }),
+                .Ok((n, word, doc)) => match try x.replace(n, word.clone(), doc.clone()) { .Ok(s) => .Ok(s), .Err(e) => .Err(.Broken { text: e.text.clone() }) },
+            }
+        })?
+    }
+
+    fn commit(asked: str) -> u64 fails { rpcbin.Fault } {
+        on(all, "commit", asked, { x => match try x.commit(now_ms()) { .Ok(n) => .Ok(n), .Err(e) => .Err(.Broken { text: e.text.clone() }) } })?
+    }
+
+    fn search(req: indexer.docs.DocSearchReq) -> indexer.docs.DocSearchResult fails { rpcbin.Fault } {
+        on(all, "search", req.db, { x =>
+            let start = std.sys.Clock.now()
+            let (most, skip) = ((req.limit ?? 0).to_u64(), (req.offset ?? 0).to_u64())
+            let r: fulltext.Found = try {
+                let q = indexer.asked.query_of(x.schema(), req.query)?
+                let sort = indexer.asked.sort_of(x.schema(), req.sort)?
+                x.search(q, skip, if most == 0 { PAGE } else { most }, sort)?
+            } catch { indexer.asked.No { text } => return .Err(.No { text }), fulltext.Refused { text, unreadable } => return .Err(refused(text, unreadable)), segments.Broken { text } => return .Err(.Broken { text }) }
+            .Ok(indexer.docs.DocSearchResult {
+                total_hits: r.total,
+                hits: [indexer.documents.hit_of(x.schema(), score, doc) for (score, doc) in r.hits],
+                took_ms: (std.sys.Clock.now() - start) / 1_000_000,
+                sorted: if req.sort is .Some(_) { .Some(true) } else { .None },
+            })
+        })?
+    }
+
+    fn count(req: indexer.docs.DocCountReq) -> u64 fails { rpcbin.Fault } {
+        on(all, "count", req.db, { x =>
+            let n: u64 = try { x.count(indexer.asked.query_of(x.schema(), req.query)?)? } catch {
+                indexer.asked.No { text } => return .Err(.No { text }), fulltext.Refused { text, unreadable } => return .Err(refused(text, unreadable)), segments.Broken { text } => return .Err(.Broken { text })
+            }
+            .Ok(n)
+        })?
+    }
+
+    fn seconds() -> u64 { (std.sys.Clock.now() - begin) / 1_000_000_000 }
+
+    fn stop() {
+        end.store(true, .Release)
+    }
+}

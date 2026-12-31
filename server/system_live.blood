@@ -1,0 +1,13 @@
+/// The service itself.
+namespace indexer.system
+
+pub layer SystemApi.Live: SystemApi needs { indexer.engine.Engine, rpcbin.Caller } {
+    fn ping() -> PingResult fails { rpcbin.Fault } { PingResult { status: "ok", version: indexer.VERSION.clone() } }
+    fn system_stats() -> SystemStats fails { rpcbin.Fault } {
+        let all = indexer.engine.Engine.list()
+        let docs: u64 = 0
+        for l in all { docs += l.docs }
+        SystemStats { uptime_secs: indexer.engine.Engine.seconds(), databases: all.len().to_u32(), total_docs: docs }
+    }
+    fn system_shutdown() -> bool fails { rpcbin.Fault } { indexer.engine.admin_only()?; indexer.engine.Engine.stop(); true }
+}

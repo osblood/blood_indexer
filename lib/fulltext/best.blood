@@ -1,0 +1,243 @@
+/// The best documents of a search, and how they are found without looking at all of them.
+namespace fulltext
+
+/// A document that is found. `segment` counts the segments of the view.
+@derive(Copy)
+pub struct Hit { pub score: f32, pub segment: u32, pub doc: u32 }
+
+/// The `most` best: the higher score, and of the same score the one that comes first. The root of the heap is the worst.
+priv struct Best { priv most: u64, priv heap: Vec<Hit>, priv least: f32 }
+
+priv const NO_LEAST: f32 = -3.4e38
+
+priv fn new_best(most: u64) -> Best { Best { most, heap: [], least: NO_LEAST } }
+
+@inline
+priv fn is_worse(a: Hit, b: Hit) -> bool {
+    a.score < b.score || (a.score == b.score && (a.segment > b.segment || (a.segment == b.segment && a.doc > b.doc)))
+}
+
+/// Takes a document in that is worth more than `least`, and comes after all that were taken.
+priv fn offer(mut b: Best, h: Hit) {
+    if b.heap.len() < b.most {
+        let i = b.heap.len()
+        b.heap.push(h)
+        while i > 0 {
+            let up = (i - 1) / 2
+            if !is_worse(b.heap[i], b.heap[up]) { break }
+            b.heap.swap(i, up)
+            i = up
+        }
+    } else {
+        b.heap[0] = h
+        let i: u64 = 0
+        while true {
+            let k = i * 2 + 1
+            if k >= b.heap.len() { break }
+            if k + 1 < b.heap.len() && is_worse(b.heap[k + 1], b.heap[k]) { k += 1 }
+            if !is_worse(b.heap[k], b.heap[i]) { break }
+            b.heap.swap(i, k)
+            i = k
+        }
+    }
+    if b.heap.len() == b.most { b.least = b.heap[0].score }
+}
+
+priv fn sorted_best(move b: Best) -> Vec<Hit> {
+    let Best { heap, .. } = move b
+    heap.sort_by({ x, y => if is_worse(y, x) { .Less } else if is_worse(x, y) { .Greater } else { .Equal } })
+    heap
+}
+
+/// Offers what is best in one segment.
+priv fn collect(mut n: Node, d: [u8], norms: Norms, alive: Vec<u64>, segment: u32, mut b: Best) {
+    if n.shape is .Term { best_of_one(mut n.word[0], d, norms, alive, segment, mut b); return () }
+    if n.shape is .Or && n.kids.len() < 64 {
+        let words = true
+        for k in n.kids { if !(k.shape is .Term) { words = false } }
+        if words { best_of_any(mut n.kids, d, norms, alive, segment, mut b); return () }
+    }
+    if n.shape is .And {
+        let words = true
+        for k in n.kids { if !(k.shape is .Term) { words = false } }
+        if words { best_of_all(mut n.kids, d, norms, alive, segment, mut b); return () }
+    }
+    // Each is worth the same, and the first ones are there already.
+    let same = n.shape is .Every | .Bits
+    while n.doc != NO_DOC {
+        if alive.is_empty() || segments.is_set(alive, n.doc) {
+            let s = score(mut n, d, norms)
+            if s > b.least { offer(mut b, Hit { score: s, segment, doc: n.doc }) } else if same { return () }
+        }
+        let _ = next(mut n, d)
+    }
+}
+
+/// One word: over each block that cannot give anything better.
+priv fn best_of_one(mut w: Word, d: [u8], norms: Norms, alive: Vec<u64>, segment: u32, mut b: Best) {
+    if w.most <= b.least { return () }
+    let norm = norms.of[w.field].view_of()
+    while w.c.doc != NO_DOC {
+        look_at(mut w, d, norms, w.c.doc)
+        while w.block_most <= b.least {
+            if w.block_last == NO_DOC || w.c.blocks == 0 { return () }
+            look_at(mut w, d, norms, w.block_last + 1)
+        }
+        if w.c.blocks > 0 && w.block != w.c.block { w.c.load(d, w.block); w.c.doc = w.c.docs[0] }
+        if w.counted && w.c.i < w.c.size { let _ = w.c.count(d) }
+        for i in w.c.i..w.c.size {
+            let doc = w.c.docs[i]
+            let tf: f32 = if w.counted { w.c.counts[i].to_f32() } else { 1.0 }
+            let s = w.weight * (tf / (tf + norm[length_code(w, d, doc)]))
+            if s > b.least && (alive.is_empty() || segments.is_set(alive, doc)) { offer(mut b, Hit { score: s, segment, doc }) }
+        }
+        w.c.turn(d)
+    }
+}
+
+/// One of some words or more: WAND with the best of each block, as in "Faster Top-k Document Retrieval Using Block-Max
+/// Indexes" (Ding and Suel) and in Tantivy (`block_wand_union.rs`, MIT, see NOTICE).
+priv fn best_of_any(mut kids: Vec<Node>, d: [u8], norms: Norms, alive: Vec<u64>, segment: u32, mut b: Best) {
+    // The words in the order of the documents they stand on; one that is at its end is left out.
+    let order: Vec<u64> = [i for i in 0..kids.len() if kids[i].word[0].c.doc != NO_DOC]
+    sort_by_doc(mut order, kids)
+    while true {
+        // The first document that can be good enough, with all the words that stand before it.
+        let (sum, at, pivot): (f32, u64, u32) = (0.0, 0, NO_DOC)
+        while at < order.len() {
+            sum += kids[order[at]].word[0].most
+            if sum > b.least { pivot = kids[order[at]].word[0].c.doc; break }
+            at += 1
+        }
+        if pivot == NO_DOC { return () }
+        let end = at + 1
+        while end < order.len() && kids[order[end]].word[0].c.doc == pivot { end += 1 }
+        let most: f32 = 0.0
+        for i in 0..end { look_at(mut kids[order[i]].word[0], d, norms, pivot); most += kids[order[i]].word[0].block_most }
+        if most <= b.least {
+            // Nothing in these blocks: on to the first document outside one of them, with the word that can give most.
+            let (to, which, high): (u32, u64, f32) = (NO_DOC, 0, -1.0)
+            for i in 0..end {
+                let w = kids[order[i]].word[0]
+                if w.block_last < to { to = w.block_last }
+                if w.most > high && w.c.doc <= pivot { high = w.most; which = i }
+            }
+            if to != NO_DOC { to += 1 }
+            for i in end..order.len() { let x = kids[order[i]].word[0].c.doc; if x < to { to = x } }
+            let moved = kids[order[which]].word[0].c.seek(d, to)
+            settle(mut order, kids, which, moved)
+            continue
+        }
+        // All words before it have to come to it.
+        let (i, there) = (at, true)
+        while i > 0 {
+            i -= 1
+            if kids[order[i]].word[0].c.doc == pivot { continue }
+            let x = kids[order[i]].word[0].c.seek(d, pivot)
+            if x != pivot { settle(mut order, kids, i, x); there = false; break }
+        }
+        if !there { continue }
+        if alive.is_empty() || segments.is_set(alive, pivot) {
+            let s: f32 = 0.0
+            for i in 0..end { s += word_score(mut kids[order[i]].word[0], d, norms) }
+            if s > b.least { offer(mut b, Hit { score: s, segment, doc: pivot }) }
+        }
+        for i in 0..end { let _ = kids[order[i]].word[0].c.next(d) }
+        order.retain({ k => kids[k].word[0].c.doc != NO_DOC })
+        sort_by_doc(mut order, kids)
+    }
+}
+
+/// Few, and nearly in order.
+priv fn sort_by_doc(mut order: Vec<u64>, kids: Vec<Node>) {
+    for i in 1..order.len() {
+        let k = order[i]
+        let doc = kids[k].word[0].c.doc
+        let j = i
+        while j > 0 && kids[order[j - 1]].word[0].c.doc > doc { order[j] = order[j - 1]; j -= 1 }
+        order[j] = k
+    }
+}
+
+/// Word number `i` of the order went on to `doc`.
+priv fn settle(mut order: Vec<u64>, kids: Vec<Node>, i: u64, doc: u32) {
+    let j = i
+    while j + 1 < order.len() && kids[order[j + 1]].word[0].c.doc < doc { order.swap(j, j + 1); j += 1 }
+    if doc == NO_DOC { let _: u64 = order.remove(j) catch { _ => 0 } }
+}
+
+/// All of some words, the rarest first: over the blocks in which even the best of each together is not enough.
+priv fn best_of_all(mut kids: Vec<Node>, d: [u8], norms: Norms, alive: Vec<u64>, segment: u32, mut b: Best) {
+    let doc = kids[0].word[0].c.doc
+    let n = kids.len()
+    while doc != NO_DOC {
+        if b.least > 0.0 {
+            let (most, to): (f32, u32) = (0.0, NO_DOC)
+            for k in mut kids {
+                look_at(mut k.word[0], d, norms, doc)
+                most += k.word[0].block_most
+                if k.word[0].block_last < to { to = k.word[0].block_last }
+            }
+            if most <= b.least {
+                if to == NO_DOC { return () }
+                doc = kids[0].word[0].c.seek(d, to + 1)
+                continue
+            }
+        }
+        let i: u64 = 1
+        while i < n && doc != NO_DOC {
+            let x = kids[i].word[0].c.seek(d, doc)
+            if x == doc { i += 1; continue }
+            doc = kids[0].word[0].c.seek(d, x)
+            i = 1
+        }
+        if doc == NO_DOC { return () }
+        if alive.is_empty() || segments.is_set(alive, doc) {
+            let s: f32 = 0.0
+            for k in mut kids { s += word_score(mut k.word[0], d, norms) }
+            if s > b.least { offer(mut b, Hit { score: s, segment, doc }) }
+        }
+        doc = kids[0].word[0].c.next(d)
+    }
+}
+
+// ---- in the order of a field
+
+/// A document with its place in the order: first those with a value.
+@derive(Copy)
+priv struct Placed { priv key: u64, priv missing: bool, priv segment: u32, priv doc: u32 }
+
+@inline
+priv fn comes_after(a: Placed, b: Placed) -> bool {
+    if a.missing != b.missing { return a.missing }
+    if a.key != b.key { return a.key > b.key }
+    a.segment > b.segment || (a.segment == b.segment && a.doc > b.doc)
+}
+
+/// Keeps the first `most` in `first`, a heap with the last of them at the root.
+priv fn collect_sorted(mut n: Node, d: [u8], c: segments.Column, down: bool, alive: Vec<u64>, segment: u32, most: u64, mut first: Vec<Placed>) {
+    while n.doc != NO_DOC {
+        if alive.is_empty() || segments.is_set(alive, n.doc) {
+            let there = c.there && c.has(d, n.doc)
+            let v = if there { c.value(d, n.doc) } else { 0 }
+            let p = Placed { key: if there && down { 0xffffffffffffffff - v } else { v }, missing: !there, segment, doc: n.doc }
+            if first.len() < most {
+                let i = first.len()
+                first.push(p)
+                while i > 0 { let up = (i - 1) / 2; if !comes_after(first[i], first[up]) { break }; first.swap(i, up); i = up }
+            } else if most > 0 && comes_after(first[0], p) {
+                first[0] = p
+                let i: u64 = 0
+                while true {
+                    let k = i * 2 + 1
+                    if k >= first.len() { break }
+                    if k + 1 < first.len() && comes_after(first[k + 1], first[k]) { k += 1 }
+                    if !comes_after(first[k], first[i]) { break }
+                    first.swap(i, k)
+                    i = k
+                }
+            }
+        }
+        let _ = next(mut n, d)
+    }
+}

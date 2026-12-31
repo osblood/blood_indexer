@@ -1,0 +1,22 @@
+O:
+format      = "hero.service/1"
+name        = "hero_indexer"
+title       = "Hero Indexer"
+line        = "Full-text search for the Hero stack over Tantivy indexes"
+description = "OpenRPC JSON-RPC daemon for Tantivy-backed full-text search (db, docs, and system domains over a Unix socket)."
+status      = "ok"
+
+[[programs]]
+name = "hero_indexer"
+kind = "daemon"
+dir  = "crates/hero_indexer_server"
+line = "OpenRPC JSON-RPC daemon (--server) for Tantivy-backed full-text search."
+
+[[uis]]
+name  = "ui"
+kind  = "dioxus"
+dir   = "crates/hero_indexer_ui"
+title = "Hero Indexer"
+
+[run]
+args = ["--server"]

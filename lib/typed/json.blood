@@ -1,0 +1,138 @@
+/// A JSON object as a value: the text to give back, with sorted keys, and the words it is found by.
+namespace typed
+
+/// Deeper than this serde_json does not go.
+priv const DEEPEST: u64 = 127
+
+priv struct Out { priv text: str, priv words: Vec<Vec<u8>>, priv path: Vec<u8> }
+
+/// The words are the path of a value, its keys with a byte 1 between them, then a byte 0, a letter for the kind and the
+/// value. A number or a moment is written so that the order of the bytes is its own. None: this is not one JSON object.
+pub fn read_json(text: str, cutter: words.Cutter, indexed: bool) -> Option<segments.Value> {
+    let o = Out { text: "", words: [], path: [] }
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let good: Option<bool> = try {
+        if c.kind()? != .Object { return .None }
+        let whole = c.clone()
+        whole.skip_value()?
+        if !whole.at_end() { return .None }
+        put_value(c, cutter, indexed, 0, mut o)?
+    }
+    if good != .Some(true) { return .None }
+    o.words.sort()
+    o.words.dedup()
+    .Some(.Json { text: o.text, words: o.words })
+}
+
+/// False: it is too deep.
+priv fn put_value(c: std.json.Cursor, cutter: words.Cutter, indexed: bool, depth: u64, mut o: Out) -> bool fails { std.json.Bad } {
+    if depth >= DEEPEST { return false }
+    match c.kind()? {
+        .Null => o.text.push("null"),
+        .Bool => { let yes = c.as_bool()?; o.text.push(if yes { "true" } else { "false" }); if indexed { put_word(mut o, 'o', if yes { 1 } else { 0 }) } },
+        .Number => return put_number(std.bytes.to_str(c.raw()?) ?? "", indexed, mut o),
+        .Str => put_text(c.as_str()?, cutter, indexed, mut o),
+        .Array => {
+            o.text.push("[")
+            let (all, first) = (c.clone(), true)
+            while all.next_elem()? is .Some(e) {
+                if !first { o.text.push(",") }
+                first = false
+                if !put_value(e, cutter, indexed, depth + 1, mut o)? { return false }
+            }
+            o.text.push("]")
+        },
+        .Object => {
+            let (all, fields): (std.json.Cursor, Vec<(str, std.json.Cursor)>) = (c.clone(), [])
+            while all.next_field()? is .Some(f) { fields.push((f.key_str()?, f.value.clone())) }
+            fields.sort_by({ a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) })
+            o.text.push("{")
+            let first = true
+            for i in 0..fields.len() {
+                // Of the same key twice the last one counts.
+                if i + 1 < fields.len() && fields[i + 1].0 == fields[i].0 { continue }
+                if !first { o.text.push(",") }
+                first = false
+                push_quoted(mut o.text, fields[i].0)
+                o.text.push(":")
+                let before = o.path.len()
+                if before > 0 { o.path.push(1) }
+                o.path.push_str(fields[i].0)
+                let plain = !fields[i].0.contains("\u{0}")
+                if !put_value(fields[i].1, cutter, indexed && plain, depth + 1, mut o)? { return false }
+                o.path.truncate(before)
+            }
+            o.text.push("}")
+        },
+    }
+    true
+}
+
+priv fn put_word(mut o: Out, kind: u8, n: u64) {
+    let w = o.path.clone()
+    w.push(0)
+    w.push(kind)
+    w.push_u64_be(n)
+    o.words.push(w)
+}
+
+priv fn put_number(raw: str, indexed: bool, mut o: Out) -> bool {
+    if raw != "-0" {
+        if i64_of(raw) is .Some(n) { o.text.push("$n"); if indexed { put_word(mut o, 'i', segments.order_of_i64(n)) }; return true }
+        if u64_of(raw) is .Some(n) { o.text.push("$n"); if indexed { put_word(mut o, 'u', n) }; return true }
+    }
+    let Some(x) = f64_of(raw) else { return false }
+    let Some(text) = f64_text(x) else { return false }
+    o.text.push(text)
+    if !indexed { return true }
+    // A whole number is found as one, whatever it was written as.
+    if std.f64.fract(x) == 0.0 && x >= -9223372036854775808.0 && x < 9223372036854775808.0 { put_word(mut o, 'i', segments.order_of_i64(x.to_i64())) }
+    else if std.f64.fract(x) == 0.0 && x >= 0.0 && x < 18446744073709551616.0 { put_word(mut o, 'u', x.to_u64()) }
+    else { put_word(mut o, 'f', segments.order_of_f64(x)) }
+    true
+}
+
+/// A text that is a date becomes one, and is given back as dates are.
+priv fn put_text(s: str, cutter: words.Cutter, indexed: bool, mut o: Out) {
+    if moment_of(s, true) is .Some(m) {
+        // What a 64-bit number of nanoseconds holds; another stays a text.
+        if m.seconds > -9_223_372_036 && m.seconds < 9_223_372_036 {
+            push_quoted(mut o.text, moment_text(m))
+            if indexed { put_word(mut o, 'd', segments.order_of_i64(m.seconds)) }
+            return ()
+        }
+    }
+    push_quoted(mut o.text, s)
+    if !indexed { return () }
+    let room: Vec<u8> = []
+    words.each(s, cutter, mut room, { word, _ =>
+        let w = o.path.clone()
+        w.push(0)
+        w.push('s')
+        w.push_bytes(word)
+        o.words.push(w)
+    })
+}
+
+priv fn push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            _ => { let hex = "0123456789abcdef"; out.push("\\u00${hex[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]}${hex[(c & 15).to_u64()..(c & 15).to_u64() + 1]}") },
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+}

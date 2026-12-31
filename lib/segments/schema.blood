@@ -1,0 +1,141 @@
+/// What an index holds: its fields, the values of a document, and the words that a value is found by.
+namespace segments
+
+@derive(Copy, Eq)
+pub enum Kind { Text, U64, I64, F64, Bool, Date, Bytes, Ip, Json }
+
+pub struct Field {
+    pub name: str,
+    pub kind: Kind,
+    /// How a text is cut into words. It counts for `Text` and `Json`.
+    pub cutter: words.Cutter = .Raw,
+    /// Keeps how often and where a word stands in a text: phrases need it, and the count makes the score.
+    pub places: bool = false,
+    /// Comes back with a document that is found.
+    pub stored: bool = false,
+    pub indexed: bool = false,
+    /// Kept as a column too, to sort by and for ranges.
+    pub fast: bool = false,
+}
+
+pub enum Value {
+    Text { text: str },
+    U64 { n: u64 },
+    I64 { n: i64 },
+    F64 { x: f64 },
+    Bool { yes: bool },
+    /// Millionths of a second since 1970.
+    Date { micros: i64 },
+    Ip { bytes: [u8; 16] },
+    /// The text to give back, and the words to find it by: the library `typed` makes them.
+    Json { text: str, words: Vec<Vec<u8>> },
+}
+
+/// A document: values with the number of their field in the schema. A text field may have more than one.
+pub struct Doc { pub values: Vec<(u32, Value)> = [] }
+
+/// Whether the values of the field have an order that a column can keep.
+pub fn Kind.is_number(k: Kind) -> bool { k == .U64 || k == .I64 || k == .F64 || k == .Date }
+
+pub fn field_of(schema: Vec<Field>, name: str) -> Option<u32> {
+    for i in 0..schema.len() { if schema[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+// ---- numbers that keep their order as u64
+
+priv const HIGH: u64 = 1 << 63
+
+pub fn order_of_i64(n: i64) -> u64 { n.to_u64() ^ HIGH }
+pub fn order_of_f64(x: f64) -> u64 { let b = std.f64.to_bits(x); if b & HIGH == 0 { b ^ HIGH } else { b ^ 0xffffffffffffffff } }
+
+/// Whole seconds: dates are found and sorted by those.
+@overflow(wrap)
+pub fn seconds_of(micros: i64) -> i64 { let r = micros % 1_000_000; (micros - r) / 1_000_000 }
+
+/// The value as a number that keeps the order, for a column and for the word it is found by. None: it is none of those.
+pub fn Value.order(v: Value) -> Option<u64> {
+    match v {
+        .U64 { n } => .Some(n),
+        .I64 { n } => .Some(order_of_i64(n)),
+        .F64 { x } => .Some(order_of_f64(x)),
+        .Bool { yes } => .Some(if yes { 1 } else { 0 }),
+        .Date { micros } => .Some(order_of_i64(seconds_of(micros))),
+        _ => .None,
+    }
+}
+
+/// The one word that a value is found by, if it is not a text that is cut.
+pub fn Value.word(v: Value) -> Vec<u8> {
+    let b: Vec<u8> = []
+    match v {
+        .Text { text } | .Json { text, .. } => b.push_str(text),
+        .Ip { bytes } => for x in bytes { b.push(x) },
+        _ => b.push_u64_be(v.order() ?? 0),
+    }
+    b
+}
+
+// ---- as stored
+
+priv fn put_doc(doc: Doc, schema: Vec<Field>, mut out: Vec<u8>) {
+    let n: u64 = 0
+    for (f, _) in doc.values { if schema[f.to_u64()].stored { n += 1 } }
+    put_var(mut out, n)
+    for (f, v) in doc.values {
+        if !schema[f.to_u64()].stored { continue }
+        put_var(mut out, f.to_u64())
+        match v {
+            .Text { text } | .Json { text, .. } => { put_var(mut out, text.len()); out.push_str(text) },
+            .U64 { n } => out.push_u64_le(n),
+            .I64 { n } | .Date { micros: n } => out.push_u64_le(n.to_u64()),
+            .F64 { x } => out.push_u64_le(std.f64.to_bits(x)),
+            .Bool { yes } => out.push(if yes { 1 } else { 0 }),
+            .Ip { bytes } => for b in bytes { out.push(b) },
+        }
+    }
+}
+
+priv fn take_doc(d: [u8], from: u64, schema: Vec<Field>) -> Doc {
+    let at = from
+    let doc = Doc {}
+    for _ in 0..take_var(d, mut at) {
+        let f = take_var(d, mut at)
+        let v: Value = match schema[f].kind {
+            .Text | .Json | .Bytes => {
+                let n = take_var(d, mut at)
+                let text = std.bytes.to_str(d[at..at + n]) ?? ""
+                at += n
+                if schema[f].kind == .Json { .Json { text, words: [] } } else { .Text { text } }
+            },
+            .Bool => { at += 1; .Bool { yes: d[at - 1] != 0 } },
+            .Ip => { let b: [u8; 16] = [0; 16]; for i in 0..16 { b[i] = d[at + i] }; at += 16; .Ip { bytes: b } },
+            k => {
+                let n = std.bytes.load_u64_le(d, at)
+                at += 8
+                match k { .U64 => .U64 { n }, .I64 => .I64 { n: n.to_i64() }, .Date => .Date { micros: n.to_i64() }, _ => .F64 { x: std.f64.from_bits(n) } }
+            },
+        }
+        doc.values.push((f.to_u32(), v))
+    }
+    doc
+}
+
+test "numbers keep their order" {
+    assert order_of_i64(-5) < order_of_i64(0) && order_of_i64(0) < order_of_i64(7)
+    assert order_of_f64(-2.5) < order_of_f64(-1.0) && order_of_f64(-1.0) < order_of_f64(0.0) && order_of_f64(0.0) < order_of_f64(1e9)
+    assert seconds_of(1_999_999) == 1 && seconds_of(-1_999_999) == -1
+}
+
+test "a document comes back as it was stored" {
+    let schema: Vec<Field> = [Field { name: "a", kind: .Text, stored: true }, Field { name: "b", kind: .I64 }, Field { name: "c", kind: .F64, stored: true },
+        Field { name: "d", kind: .Bool, stored: true }, Field { name: "e", kind: .Date, stored: true }]
+    let doc = Doc { values: [(0, .Text { text: "één" }), (1, .I64 { n: 4 }), (0, .Text { text: "" }), (2, .F64 { x: -1.5 }), (3, .Bool { yes: true }), (4, .Date { micros: -7 })] }
+    let b: Vec<u8> = [0]
+    put_doc(doc, schema, mut b)
+    let back = take_doc(b.view_of(), 1, schema)
+    assert back.values.len() == 5
+    assert back.values[0].1.word() == std.bytes.of_str("één")
+    assert back.values[2].1.order() == .Some(order_of_f64(-1.5))
+    match back.values[4].1 { .Date { micros } => assert micros == -7, _ => assert false }
+}

@@ -1,0 +1,251 @@
+/// Documents on their way to a segment. Each word of a field gets a number when it is first seen, and the text becomes a row
+/// of those numbers; when the segment is written the rows are turned into lists by counting, without a sort of the whole.
+namespace segments
+
+/// A word longer than this is left out.
+priv const LONGEST_WORD: u64 = 65530
+/// In a row: the next number is the place where the next word stands.
+priv const JUMP: u32 = 0xffffffff
+
+/// Words and their numbers.
+pub struct Table { priv slots: Vec<u64>, priv bytes: Vec<u8>, priv starts: Vec<u32>, priv uses: Vec<u32> }
+
+pub struct FieldIn {
+    priv table: Table
+    priv row: Vec<u32>
+    /// Where in the row each document ends.
+    priv ends: Vec<u32>
+    priv lengths: Vec<u8>
+    priv tokens: u64
+    /// Of the document at hand: the place after the last word, and how many words.
+    priv place: u32
+    priv words: u32
+    priv next: u32
+}
+
+pub struct ColumnIn { priv values: Vec<u64>, priv present: Vec<u64> }
+
+/// All documents before `limit` with this word go.
+pub struct Removal { pub field: u32, pub word: Vec<u8>, pub limit: u32 }
+
+pub struct Builder {
+    pub docs: u32
+    priv fields: Vec<FieldIn>
+    priv columns: Vec<ColumnIn>
+    priv store: StoreOut
+    pub removals: Vec<Removal>
+    priv room: Vec<u8>
+}
+
+priv fn new_table() -> Table { Table { slots: std.Vec.filled(1024, 0u64), bytes: [], starts: [0], uses: [] } }
+
+pub fn Table.len(t: Table) -> u64 { t.uses.len() }
+@inline
+pub fn Table.word(t: Table, id: u64) -> [u8] from { t } { t.bytes.view_of()[t.starts[id].to_u64()..t.starts[id + 1].to_u64()] }
+
+/// The number of a word; a new one when it was not seen before.
+@overflow(wrap)
+pub fn Table.number(mut t: Table, word: [u8]) -> u32 {
+    let h = std.hash.wyhash(word, 0)
+    let mask = t.slots.len() - 1
+    let i = h & mask
+    let mark = h & 0xffffffff00000000
+    while true {
+        let s = t.slots[i]
+        if s == 0 { break }
+        if s & 0xffffffff00000000 == mark {
+            let id = (s & 0xffffffff) - 1
+            if std.bytes.eq(t.word(id), word) { t.uses[id] += 1; return id.to_u32() }
+        }
+        i = (i + 1) & mask
+    }
+    let id = t.uses.len()
+    t.slots[i] = mark | (id + 1)
+    t.bytes.push_bytes(word)
+    t.starts.push(t.bytes.len().to_u32())
+    t.uses.push(1)
+    if (id + 1) * 2 > t.slots.len() { t.grow() }
+    id.to_u32()
+}
+
+@overflow(wrap)
+pub fn Table.grow(mut t: Table) {
+    let size = t.slots.len() * 2
+    let slots: Vec<u64> = std.Vec.filled(size, 0u64)
+    for id in 0..t.uses.len() {
+        let h = std.hash.wyhash(t.word(id), 0)
+        let i = h & (size - 1)
+        while slots[i] != 0 { i = (i + 1) & (size - 1) }
+        slots[i] = (h & 0xffffffff00000000) | (id + 1)
+    }
+    t.slots = move slots
+}
+
+pub fn Builder.new(schema: Vec<Field>) -> Builder {
+    Builder {
+        docs: 0, fields: [FieldIn { table: new_table(), row: [], ends: [], lengths: [], tokens: 0, place: 0, words: 0, next: 0 } for _ in schema],
+        columns: [ColumnIn { values: [], present: [] } for _ in schema], store: StoreOut.new(), removals: [], room: [],
+    }
+}
+
+/// The memory it takes, with what it takes to write it.
+pub fn Builder.size(b: Builder) -> u64 {
+    let n = b.store.body.len() + b.store.open.len()
+    for f in b.fields { n += f.row.len() * 12 + f.table.bytes.len() + f.table.uses.len() * 24 + f.ends.len() * 5 }
+    for c in b.columns { n += c.values.len() * 8 }
+    n
+}
+
+@inline
+priv fn put_word(mut f: FieldIn, word: [u8], place: u32, places: bool) {
+    if word.len > LONGEST_WORD { return () }
+    if places && place != f.next { f.row.push(JUMP); f.row.push(place) }
+    f.next = place + 1
+    f.row.push(f.table.number(word))
+    f.words += 1
+}
+
+/// Takes a document in. Its fields and values fit the schema.
+pub fn Builder.add(mut b: Builder, schema: Vec<Field>, doc: Doc) {
+    b.store.add(doc, schema)
+    for (n, v) in doc.values {
+        let i = n.to_u64()
+        let s = schema[i]
+        if s.indexed { index_value(mut b.fields[i], s, v, mut b.room) }
+        if s.fast && s.kind.is_number() {
+            while b.columns[i].values.len() < b.docs.to_u64() { b.columns[i].values.push(0) }
+            if b.columns[i].values.len() == b.docs.to_u64() { b.columns[i].values.push(0) }
+            let at = b.docs.to_u64()
+            b.columns[i].values[at] = v.order() ?? 0
+            while b.columns[i].present.len() <= at / 64 { b.columns[i].present.push(0) }
+            b.columns[i].present[at / 64] |= 1u64 << (at % 64)
+        }
+    }
+    for i in 0..schema.len() {
+        if !schema[i].indexed { continue }
+        b.fields[i].ends.push(b.fields[i].row.len().to_u32())
+        b.fields[i].lengths.push(length_code(b.fields[i].words))
+        b.fields[i].tokens += b.fields[i].words.to_u64()
+        b.fields[i].place = 0
+        b.fields[i].words = 0
+        b.fields[i].next = 0
+    }
+    b.docs += 1
+}
+
+priv fn index_value(mut f: FieldIn, s: Field, v: Value, mut room: Vec<u8>) {
+    match v {
+        .Text { text } => {
+            let (start, end) = (f.place, f.place)
+            words.each(text, s.cutter, mut room) { w, p =>
+                put_word(mut f, w, start + p, s.places)
+                end = start + p + 1
+            }
+            // The next value of the field does not make a phrase with this one.
+            f.place = end + 1
+        },
+        // Where a word stands in it nobody can ask.
+        .Json { words: all, .. } => for w in all { put_word(mut f, w.view_of(), 0, false) },
+        _ => put_word(mut f, v.word().view_of(), 0, false),
+    }
+}
+
+/// Every document that is in here now and has this word goes, when the segment is written.
+pub fn Builder.remove(mut b: Builder, field: u32, word: [u8]) {
+    if b.docs > 0 { b.removals.push(Removal { field, word: word.to_vec(), limit: b.docs }) }
+}
+
+// ---- writing
+
+pub struct FieldBytes { priv lists: Vec<u8>, priv words: Vec<u8>, priv plan: FieldPlan }
+
+/// The numbers of the words, in the order of the words.
+priv fn sorted_words(t: Table) -> Vec<u32> {
+    // Most differ in the first eight bytes.
+    let all: Vec<(u64, u32)> = std.Vec.with_capacity(t.len())
+    for id in 0..t.len() {
+        let w = t.word(id)
+        let k: u64 = 0
+        for i in 0..8 { k = (k << 8) | (if i < w.len { w[i].to_u64() } else { 0 }) }
+        all.push((k, id.to_u32()))
+    }
+    all.sort_unstable_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.bytes.cmp(t.word(a.1.to_u64()), t.word(b.1.to_u64())) } })
+    [id for (_, id) in all]
+}
+
+priv fn field_bytes(f: FieldIn, places: bool) -> FieldBytes {
+    let order = sorted_words(f.table)
+    // Where the uses of each word begin, in the order of the words.
+    let from: Vec<u32> = std.Vec.filled(order.len(), 0u32)
+    let n: u32 = 0
+    for id in order { from[id.to_u64()] = n; n += f.table.uses[id.to_u64()] }
+    let docs: Vec<u32> = std.Vec.filled(n.to_u64(), 0u32)
+    let at: Vec<u32> = if places { std.Vec.filled(n.to_u64(), 0u32) } else { [] }
+    let i: u64 = 0
+    for doc in 0..f.ends.len() {
+        let (end, place): (u64, u32) = (f.ends[doc].to_u64(), 0)
+        while i < end {
+            let x = f.row[i]
+            i += 1
+            if x == JUMP { place = f.row[i]; i += 1; continue }
+            let to = from[x.to_u64()].to_u64()
+            from[x.to_u64()] += 1
+            docs[to] = doc.to_u32()
+            if places { at[to] = place; place += 1 }
+        }
+    }
+    let (list, dictionary, lists): (ListOut, DictionaryOut, Vec<u8>) = (ListOut.new(places), DictionaryOut.new(), [])
+    let a: u64 = 0
+    for id in order {
+        let end = a + f.table.uses[id.to_u64()].to_u64()
+        while a < end {
+            let (doc, b) = (docs[a], a + 1)
+            while b < end && docs[b] == doc { b += 1 }
+            list.add(doc, (b - a).to_u32(), f.lengths[doc.to_u64()])
+            if places { let last: u32 = 0; for j in a..b { list.place(at[j] - last); last = at[j] } }
+            a = b
+        }
+        let start = lists.len()
+        dictionary.add(f.table.word(id.to_u64()), list.finish(start, mut lists))
+    }
+    let (words, x) = DictionaryOut.finish(move dictionary)
+    FieldBytes { lists: move lists, words: move words, plan: FieldPlan { indexed: true, places, words: x, tokens: f.tokens } }
+}
+
+/// Writes all of it as segment `id`. It is on the disk after that.
+pub fn Builder.write(mut b: Builder, schema: Vec<Field>, dir: str, id: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+    let out = FileOut.open(segment_path(dir, id))?
+    b.write_parts(schema, mut out) catch { e => { FileOut.drop(move out); fail e } }
+    FileOut.close(move out)?
+}
+
+pub fn Builder.write_parts(mut b: Builder, schema: Vec<Field>, mut out: FileOut) needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+    b.store.close_block()
+    out.put(b.store.body.view_of())?
+    let numbers: Vec<u64> = [i for i in 0..schema.len()]
+    let made = std.tasks.par_map_dynamic<u64, FieldBytes>(numbers.view_of(), 1, { i: u64 =>
+        if schema[i].indexed { field_bytes(b.fields[i], schema[i].places && schema[i].kind == .Text) } else { FieldBytes { lists: [], words: [], plan: FieldPlan {} } }
+    })
+    let plans: Vec<FieldPlan> = []
+    for i in 0..schema.len() {
+        let plan = made[i].plan
+        if plan.indexed {
+            plan.words.lists = out.at()
+            out.put(made[i].lists.view_of())?
+            plan.words.at = out.at()
+            out.put(made[i].words.view_of())?
+            put_lengths(mut plan, b.fields[i].lengths.view_of(), mut out)?
+        }
+        if schema[i].fast && schema[i].kind.is_number() {
+            while b.columns[i].values.len() < b.docs.to_u64() { b.columns[i].values.push(0) }
+            while b.columns[i].present.len() < words_for(b.docs) { b.columns[i].present.push(0) }
+            let start = out.at()
+            plan.column = Column.write(b.columns[i].values.view_of(), b.columns[i].present.view_of(), b.docs, start, mut out.body)
+            out.spill(1 << 20)?
+        }
+        plans.push(plan)
+    }
+    let at = out.at()
+    let store = b.store.write_index(0, at, mut out.body)
+    put_plan(b.docs, plans.view_of(), store, mut out)?
+}

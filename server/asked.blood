@@ -1,0 +1,108 @@
+/// What a caller asks, as the question that the index understands. The words of the refusals are those of hero_indexer:
+/// callers look at them.
+namespace indexer.asked
+
+/// The caller asked something that cannot be.
+pub struct No { pub text: str }
+
+priv fn no(text: str) -> No { No { text: "Invalid query: $text" } }
+
+pub fn field_number(schema: [segments.Field], name: str) -> u32 fails { No } {
+    for i in 0..schema.len { if schema[i].name == name { return i.to_u32() } }
+    fail No { text: "Field not found: $name" }
+}
+
+/// Of the three forms the first that is there: boost, boolean, leaf; nothing asks for all.
+pub fn query_of(schema: [segments.Field], spec: Option<indexer.docs.QuerySpec>) -> fulltext.Query fails { No } {
+    let Some(s) = spec else { return .All }
+    if s.boost is .Some(b) { return .Boost { query: [leaf(schema, b.query)?], by: b.boost ?? 1.0 } }
+    if s.boolean is .Some(b) {
+        let q = (leaves(schema, b.must)?, leaves(schema, b.should)?, leaves(schema, b.must_not)?)
+        if !q.0.is_empty() || !q.1.is_empty() || !q.2.is_empty() { return .Bool { must: q.0, should: q.1, must_not: q.2 } }
+    }
+    if s.leaf is .Some(l) { return leaf(schema, l)? }
+    .All
+}
+
+priv fn leaves(schema: [segments.Field], all: Option<Vec<indexer.docs.QueryLeaf>>) -> Vec<fulltext.Query> fails { No } {
+    let out: Vec<fulltext.Query> = []
+    if all is .Some(ls) { for l in ls { out.push(leaf(schema, l)?) } }
+    out
+}
+
+/// Without a field it is asked of every text field; one that cannot take the value is left out.
+priv fn leaf(schema: [segments.Field], l: indexer.docs.QueryLeaf) -> fulltext.Query fails { No } {
+    let name = l.field ?? ""
+    if l.r#type == .All { return .All }
+    if name != "" || l.r#type == .Range { return leaf_of(schema, field_number(schema, name)?, l)? }
+    let (found, last): (Vec<fulltext.Query>, No) = ([], no("no field given, and the index has no text field to search"))
+    for i in 0..schema.len {
+        if schema[i].kind != .Text || !schema[i].indexed { continue }
+        found.push(leaf_of(schema, i.to_u32(), l) catch { e => { last = e; continue } })
+    }
+    if found.is_empty() { fail last }
+    .Bool { must: [], should: found, must_not: [] }
+}
+
+priv fn leaf_of(schema: [segments.Field], number: u32, l: indexer.docs.QueryLeaf) -> fulltext.Query fails { No } {
+    let f = schema[number.to_u64()].clone()
+    let value = l.value ?? ""
+    match l.r#type {
+        .All => .All,
+        .Match => {
+            if value.trim().is_empty() { return .All }
+            let found = words_of(f, value)
+            if found.is_empty() {
+                fail no("match on `${f.name}` produced no terms: the field's tokenizer (${f.cutter.name()}) discards every token in ${typed.quoted(value)} (the `default` tokenizer drops tokens longer than 40 bytes). Declare the field as `str` and use a `term` query for exact lookups.")
+            }
+            let all: Vec<fulltext.Query> = [.Term { field: number, word: w.clone(), counted: true } for (_, w) in found]
+            let q: fulltext.Query = if all.len() == 1 { all[0].clone() } else { .Bool { must: all, should: [], must_not: [] } }
+            let by = l.boost ?? 0.0
+            if by == 0.0 { q } else { .Boost { query: [q], by } }
+        },
+        .Term => .Term { field: number, word: typed.word_of(f, value) catch { typed.Wrong { takes } => fail no(takes) }, counted: false },
+        .Phrase => {
+            let all = words_of(f, value)
+            if all.is_empty() { fail no("Phrase query requires at least one term") }
+            if all.len() == 1 { .Term { field: number, word: all[0].1.clone(), counted: true } } else { .Phrase { field: number, words: all, slop: l.slop ?? 0 } }
+        },
+        .Fuzzy => { let d = l.distance ?? 0; .Fuzzy { field: number, text: as_kept(f, value), distance: if d == 0 { 1 } else { d }, prefix: l.prefix ?? false } },
+        .Regex => .Pattern { field: number, pattern: as_kept(f, value) },
+        .Prefix => .Prefix { field: number, text: as_kept(f, value) },
+        .Range => {
+            if f.kind != .U64 && f.kind != .I64 && f.kind != .F64 { fail no("Range query not supported for field: ${f.name}") }
+            let (low, high): (u64, u64) = (0, 0xffffffffffffffff)
+            if bound(f, l.gte)? is .Some(n) { low = n } else if bound(f, l.gt)? is .Some(n) { if n == high { return .Nothing }; low = n + 1 }
+            if bound(f, l.lte)? is .Some(n) { high = n } else if bound(f, l.lt)? is .Some(n) { if n == 0 { return .Nothing }; high = n - 1 }
+            .Range { field: number, low, high }
+        },
+    }
+}
+
+/// The words of a question, cut as those of the field were.
+priv fn words_of(f: segments.Field, value: str) -> Vec<(u32, Vec<u8>)> {
+    if f.kind != .Text || !f.indexed { return [(0, std.bytes.of_str(value))] }
+    let all: Vec<(u32, Vec<u8>)> = []
+    for (w, _) in words.all(value, f.cutter) { all.push((all.len().to_u32(), w.clone())) }
+    all
+}
+
+/// The words of a text that is cut have no capitals.
+priv fn as_kept(f: segments.Field, value: str) -> str { if f.kind == .Text && f.indexed && f.cutter != .Raw { std.text.lower(value) } else { value.clone() } }
+
+priv fn bound(f: segments.Field, text: Option<str>) -> Option<u64> fails { No } {
+    let s = text ?? ""
+    if s == "" { return .None }
+    let wrong = match f.kind { .U64 => "Expected unsigned integer value", .I64 => "Expected integer value", _ => "Expected floating point value" }
+    let v: segments.Value = typed.value_of(f, s) catch { _ => fail no(wrong) }
+    v.order()
+}
+
+/// The field to sort by has a column.
+pub fn sort_of(schema: [segments.Field], sort: Option<indexer.docs.SortBy>) -> Option<fulltext.Sort> fails { No } {
+    let Some(s) = sort else { return .None }
+    let n: u32 = field_number(schema, s.field) catch { _ => fail No { text: "field not found: ${s.field}" } }
+    let f = schema[n.to_u64()]
+    if !f.kind.is_number() || !f.fast { fail No { text: "cannot sort by field ${s.field}: it must be a u64, i64, f64 or date field declared fast" } }
+    .Some(fulltext.Sort { field: n, down: s.descending ?? false })
+}

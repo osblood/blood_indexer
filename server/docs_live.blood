@@ -1,0 +1,17 @@
+/// Documents, and finding them.
+namespace indexer.docs
+
+pub layer DocsApi.Live: DocsApi needs { indexer.engine.Engine } {
+    fn doc_add(req: DocAddReq) -> u64 fails { rpcbin.Fault } { indexer.engine.Engine.add(req.db, [req.document.clone()], true)? }
+    fn doc_add_batch(req: DocAddBatchReq) -> DocAddBatchResult fails { rpcbin.Fault } {
+        let opstamp = indexer.engine.Engine.add(req.db, req.documents, false)?
+        DocAddBatchResult { count: req.documents.len().to_u32(), opstamp }
+    }
+    fn doc_delete(req: DocDeleteReq) -> bool fails { rpcbin.Fault } { indexer.engine.Engine.remove(req.db, req.field, req.value)?; true }
+    fn doc_upsert(req: DocUpsertReq) -> u64 fails { rpcbin.Fault } { indexer.engine.Engine.replace(req)? }
+    fn index_commit(db: str) -> u64 fails { rpcbin.Fault } { indexer.engine.Engine.commit(db)? }
+    /// A commit is seen by every search after it, so there is nothing to load again.
+    fn index_reload(db: str) -> bool fails { rpcbin.Fault } { let _ = indexer.engine.Engine.schema(db)?; true }
+    fn doc_search(req: DocSearchReq) -> DocSearchResult fails { rpcbin.Fault } { indexer.engine.Engine.search(req)? }
+    fn doc_count(req: DocCountReq) -> u64 fails { rpcbin.Fault } { indexer.engine.Engine.count(req)? }
+}

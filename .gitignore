@@ -1,0 +1,11 @@
+/target/
+/lib/*
+!/lib/words/
+!/lib/segments/
+!/lib/fulltext/
+!/lib/indexes/
+!/lib/typed/
+gen/
+stamp.blood
+
+__pycache__/

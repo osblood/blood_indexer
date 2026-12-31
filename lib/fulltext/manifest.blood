@@ -1,0 +1,86 @@
+/// `index.json`: the fields of an index and the segments that count. It is replaced as a whole, so an index is always that of
+/// one commit; files that it does not name are left from a commit that did not end, and are removed.
+namespace fulltext
+
+priv const MANIFEST: str = "index.json"
+priv const FORMAT: u64 = 1
+
+@derive(std.Json)
+priv struct FieldRow { priv name: str, priv kind: str, priv cutter: str, priv places: bool, priv stored: bool, priv indexed: bool, priv fast: bool }
+
+/// `bits`: 0, or the number in the name of the file with a bit for each document that is still there.
+@derive(std.Json)
+priv struct SegmentRow { priv id: u64, priv docs: u32, priv gone: u32, priv bits: u64 }
+
+@derive(std.Json)
+priv struct Manifest { priv format: u64, priv stamp: u64, priv next: u64, priv fields: Vec<FieldRow>, priv segments: Vec<SegmentRow> }
+
+priv fn kind_name(k: segments.Kind) -> str {
+    match k { .Text => "text", .U64 => "u64", .I64 => "i64", .F64 => "f64", .Bool => "bool", .Date => "date", .Bytes => "bytes", .Ip => "ip", .Json => "json" }
+}
+
+priv fn kind_of(name: str) -> Option<segments.Kind> {
+    match name {
+        "text" => .Some(.Text), "u64" => .Some(.U64), "i64" => .Some(.I64), "f64" => .Some(.F64), "bool" => .Some(.Bool), "date" => .Some(.Date),
+        "bytes" => .Some(.Bytes), "ip" => .Some(.Ip), "json" => .Some(.Json), _ => .None,
+    }
+}
+
+priv fn row_of(f: segments.Field) -> FieldRow {
+    FieldRow { name: f.name.clone(), kind: kind_name(f.kind).clone(), cutter: f.cutter.name().clone(), places: f.places, stored: f.stored, indexed: f.indexed, fast: f.fast }
+}
+
+priv fn field_of_row(r: FieldRow) -> Option<segments.Field> {
+    let (Some(kind), Some(cutter)) = (kind_of(r.kind), words.Cutter.of(r.cutter)) else { return .None }
+    .Some(segments.Field { name: r.name.clone(), kind, cutter, places: r.places, stored: r.stored, indexed: r.indexed, fast: r.fast })
+}
+
+priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { segments.Broken } {
+    let path = "$dir/$MANIFEST"
+    let text = std.sys.Fs.read(path) catch { e => fail segments.trouble(e, path) }
+    let m: Manifest = std.json.decode_bytes<Manifest>(text.view_of()) catch { _ => fail segments.Broken { text: "$path cannot be read" } }
+    if m.format != FORMAT { fail segments.Broken { text: "$path has format ${m.format}, and this program knows $FORMAT" } }
+    m
+}
+
+/// After this the index is what `m` says, whatever happens.
+priv fn write_manifest(dir: str, m: Manifest) needs { std.sys.Fs } fails { segments.Broken } {
+    write_file(dir, "$MANIFEST.new", std.bytes.of_str(std.json.encode<Manifest>(m)).view_of())?
+    std.sys.Fs.rename("$dir/$MANIFEST.new", "$dir/$MANIFEST") catch { e => fail segments.trouble(e, dir) }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail segments.trouble(e, dir) }
+}
+
+priv fn write_file(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { segments.Broken } {
+    let path = "$dir/$name"
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail segments.trouble(e, path) }
+    let done: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    if done is .Err(e) { fail segments.trouble(e, path) }
+}
+
+priv fn bits_name(id: u64, number: u64) -> str { "$id.$number.del" }
+
+priv fn write_bits(dir: str, id: u64, number: u64, bits: Vec<u64>) needs { std.sys.Fs } fails { segments.Broken } {
+    let b: Vec<u8> = std.Vec.with_capacity(bits.len() * 8)
+    for w in bits { b.push_u64_le(w) }
+    write_file(dir, bits_name(id, number), b.view_of())?
+}
+
+priv fn read_bits(dir: str, r: SegmentRow) -> Vec<u64> needs { std.sys.Fs } fails { segments.Broken } {
+    if r.bits == 0 { return [] }
+    let path = "$dir/${bits_name(r.id, r.bits)}"
+    let b = std.sys.Fs.read(path) catch { e => fail segments.trouble(e, path) }
+    if b.len() != segments.words_for(r.docs) * 8 { fail segments.Broken { text: "$path is not whole" } }
+    [std.bytes.load_u64_le(b.view_of(), i * 8) for i in 0..b.len() / 8]
+}
+
+/// Removes the files of segments that the manifest does not name.
+priv fn tidy(dir: str, m: Manifest) needs { std.sys.Fs } {
+    let known: Set<str> = []
+    for s in m.segments { let _ = known.insert("${s.id}.seg"); if s.bits != 0 { let _ = known.insert(bits_name(s.id, s.bits)) } }
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { _ => return () } { found.push(e.name.clone()) }
+    for name in found {
+        if (name.ends_with(".seg") || name.ends_with(".del") || name.ends_with(".new")) && !known.contains(name) { std.sys.Fs.remove("$dir/$name") catch { _ => () } }
+    }
+}

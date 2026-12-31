@@ -1,0 +1,136 @@
+/// Text into words, as Tantivy does it with its tokenizers `raw`, `default`, `whitespace` and `en_stem`: an index and a
+/// question must be cut in the same way, and a caller sees the difference in what is found and in the scores.
+namespace words
+
+@derive(Copy, Eq)
+pub enum Cutter {
+    /// The whole text is one word.
+    Raw,
+    /// Letters and digits stay together, in lower case; a word of 40 bytes or more is left out.
+    Default,
+    /// `Default`, and then the stem of each word as an English one.
+    English,
+    /// What stands between spaces, as it is.
+    Whitespace,
+}
+
+/// None: there is no cutter of that name.
+pub fn Cutter.of(name: str) -> Option<Cutter> {
+    match name { "raw" => .Some(.Raw), "default" => .Some(.Default), "en_stem" => .Some(.English), "whitespace" => .Some(.Whitespace), _ => .None }
+}
+
+pub fn Cutter.name(c: Cutter) -> str { match c { .Raw => "raw", .Default => "default", .English => "en_stem", .Whitespace => "whitespace" } }
+
+/// A word of this many bytes is left out by `default` and `en_stem`; its place is kept.
+pub const TOO_LONG: u64 = 40
+
+/// Gives each word with its place in the text, counted from 0. A place that is missing is a word that was left out.
+/// `room` is working memory, to use again.
+pub fn each(text: str, cutter: Cutter, mut room: Vec<u8>, take: ([u8], u32) -> () fails E) fails E {
+    match cutter {
+        .Raw => { room.clear(); room.push_str(text); take(room.view_of(), 0)? },
+        .Whitespace => between_spaces(text, mut room, take)?,
+        .Default => alphanumeric(text, false, mut room, take)?,
+        .English => alphanumeric(text, true, mut room, take)?,
+    }
+}
+
+priv fn is_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+
+priv fn between_spaces(b: str, mut room: Vec<u8>, take: ([u8], u32) -> () fails E) fails E {
+    let (i, place): (u64, u32) = (0, 0)
+    let n = b.len()
+    while i < n {
+        if is_space(b.byte(i)) { i += 1; continue }
+        room.clear()
+        while i < n && !is_space(b.byte(i)) { room.push(b.byte(i)); i += 1 }
+        take(room.view_of(), place)?
+        place += 1
+    }
+}
+
+/// 0: not part of a word. Else the byte in lower case.
+priv const LOWER: [u8; 128] = lower_table()
+priv fn lower_table() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for i in 0..128 {
+        let c = i.to_u8()
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') { t[i] = c }
+        if c >= 'A' && c <= 'Z' { t[i] = c + 32 }
+    }
+    t
+}
+
+priv fn alphanumeric(text: str, stemmed: bool, mut room: Vec<u8>, take: ([u8], u32) -> () fails E) fails E {
+    let n = text.len()
+    let (i, place): (u64, u32) = (0, 0)
+    while i < n {
+        room.clear()
+        let from = i
+        while i < n {
+            let c = text.byte(i)
+            if c < 128 {
+                let l = LOWER[c.to_u64()]
+                if l == 0 { break }
+                room.push(l)
+                i += 1
+            } else {
+                let d = std.text.decode_char(text, i)
+                if !std.text.is_alphanumeric(d.c) { break }
+                push_lower(mut room, text, i, d)
+                i += d.len
+            }
+        }
+        if i > from {
+            // The limit is on the word as it was written.
+            if i - from < TOO_LONG {
+                if stemmed { stem(mut room) }
+                take(room.view_of(), place)?
+            }
+            place += 1
+        }
+        if i < n { i += if text.byte(i) < 128 { 1 } else { std.text.decode_char(text, i).len } }
+    }
+}
+
+priv fn push_lower(mut room: Vec<u8>, text: str, at: u64, d: std.text.Decoded) {
+    // The one letter that becomes two.
+    if std.text.scalar_at(text, at) == 0x130 { room.push_str("i\u{307}"); return () }
+    let s: str = ""
+    s.push_char(std.text.lower_char(d.c))
+    room.push_str(s)
+}
+
+/// The words of a text, for a question and for tests.
+pub fn all(text: str, cutter: Cutter) -> Vec<(Vec<u8>, u32)> {
+    let found: Vec<(Vec<u8>, u32)> = []
+    let room: Vec<u8> = []
+    each(text, cutter, mut room) { w, p => found.push((w.to_vec(), p)) }
+    found
+}
+
+priv fn shown(text: str, cutter: Cutter) -> str {
+    let s = ""
+    for (w, p) in all(text, cutter) { s.push("$p:${std.bytes.to_str(w.view_of()) ?? "?"} ") }
+    s
+}
+
+test "the default cutter" {
+    assert shown("Hello, happy tax payer!", .Default) == "0:hello 1:happy 2:tax 3:payer "
+    assert shown("", .Default) == ""
+    assert shown("  a-b_c  ÉCOLE İx straße 12.5", .Default) == "0:a 1:b 2:c 3:école 4:i\u{307}x 5:straße 6:12 7:5 "
+    assert shown("日本 語", .Default) == "0:日本 1:語 "
+}
+
+test "a word that is too long keeps its place" {
+    let long = "x".repeat(40)
+    assert shown("a $long b", .Default) == "0:a 2:b "
+    assert shown("a ${"x".repeat(39)} b", .Default) == "0:a 1:${"x".repeat(39)} 2:b "
+}
+
+test "the other cutters" {
+    assert shown("Hello, World", .Raw) == "0:Hello, World "
+    assert shown("", .Raw) == "0: "
+    assert shown(" Hello,  World\n", .Whitespace) == "0:Hello, 1:World "
+    assert shown("Running dogs were happily jumped", .English) == "0:run 1:dog 2:were 3:happili 4:jump "
+}

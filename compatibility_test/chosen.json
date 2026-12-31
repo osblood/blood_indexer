@@ -1,0 +1,10 @@
+[
+  ["At least one bound must be set", "a range without bounds: Rust fails, here it is every document with a value"],
+  ["doc_count .*panicked with message", "to count a question that fails in the search: Rust breaks, here it is refused with the words of the search"],
+  ["\"type\": \"prefix\", \"field\": \"(u|i|f|slow|when|yes|ip|j|jr)\"", "a prefix in a number, date or JSON field: the bytes in the index are not all text, and Rust finds only those that look like it by chance"],
+  ["\"type\": \"term\", \"field\": \"col\".*is not indexed.*\\| \\{\"hits\"", "a term in a number that is only a column (fast, not indexed): Rust counts it and then refuses the search; here both answer"],
+  ["=> LOOSE PHRASE", "a phrase of three words or more with a slop: Rust forgets, wherever it needs no score (the count, must_not, sort), how far the first words were moved, so its total is higher than what it finds; the hits are the same"],
+  ["=> LOOSE SCORE", "the score of a phrase of three words or more with a slop: it hangs on which word is the rarest in the segment, and so differs between two runs of Rust as well (compare.py --itself)"],
+  ["\"type\": \"fuzzy\".*\"prefix\": true", "fuzzy with prefix: Rust takes it for `two letters that changed places are one step`; here it also finds words that begin so, as the contract says"],
+  ["regex parse error", "a regular expression that cannot be read: refused by both, in other words"]
+]

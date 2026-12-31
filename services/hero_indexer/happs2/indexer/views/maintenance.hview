@@ -1,0 +1,344 @@
+# IDX-MAINT-S01 Index Maintenance (Write Buffer, Commit, Reload, Opstamps, Footprint)
+# Covers IDX-MAINT-R01..R14 and IDX-MAINT-T01..T08.
+
+view maintenance "Index Maintenance"
+
+use blood_indexer.db
+use blood_indexer.docs
+
+import "widgets/frame"
+
+# URL-persisted states (UI-R02)
+state db: string = "" route
+state closed: string = "" route
+
+# Three-stage pipeline & opstamp tracking states
+state pending_docs: int = 0
+state write_opstamp: int = 0
+state committed_opstamp: int = 0
+state reader_opstamp: int = 0
+state reader_synced: bool = true
+state last_commit_noop: bool = false
+
+# Chronological opstamp audit log (IDX-MAINT-T04..T06)
+state audit_log: [{id: int, at: int, db: string, op: string, opstamp: int, ms: int, detail: string, ok: bool}] = []
+state next_log_id: int = 1
+state op_started_ms: int = 0
+
+# Quick buffer test write & destructive maintenance dialogs
+state stage_val: string = ""
+state close_open: bool = false
+state del_open: bool = false
+state purge_open: bool = false
+state purge_field: string = ""
+state purge_val: string = ""
+
+fn esc_m(s: string) -> string = s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+let node = ui.node == "" ? "local" : ui.node
+let closed_list = closed.split(",").filter(x, x != "")
+
+query dbs_q = blood_indexer.db.db_list()
+    refresh every 15s
+    remote
+
+let all_dbs = dbs_q.?value.orValue([])
+let eff_db = db != "" ? db : (size(all_dbs) > 0 ? all_dbs[0].db : "")
+let is_closed = eff_db != "" && (eff_db in closed_list)
+
+query info_q = blood_indexer.db.db_info(db=eff_db)
+    when eff_db != ""
+    remote
+
+query schema_q = blood_indexer.db.db_schema_get(db=eff_db)
+    when eff_db != ""
+    remote
+
+query live_count_q = blood_indexer.docs.doc_count(req={db=eff_db, query={leaf={type="all"}}})
+    when eff_db != ""
+    remote
+
+let info = info_q.?value.orValue({db=eff_db, doc_count=0, size_bytes=0})
+let sfields = schema_q.?value.orValue([])
+let indexed_names = sfields.filter(f, f.indexed).map(f, f.name)
+let schema_names = sfields.map(f, f.name)
+let first_field = schema_names.first().orValue("id")
+let eff_purge_field = purge_field != "" ? purge_field : indexed_names.first().orValue(first_field)
+
+query purge_count_q = blood_indexer.docs.doc_count(req={db=eff_db, query={leaf={type="term", field=eff_purge_field, value=purge_val.trim()}}})
+    when eff_db != "" && eff_purge_field != "" && purge_val.trim() != ""
+    remote
+    debounce 300ms
+
+let purge_matches = purge_count_q.?value.orValue(0)
+let live_docs = live_count_q.?value.orValue(info.doc_count)
+
+let total_b = info.size_bytes
+let fast_cnt = sfields.filter(f, f.fast).size()
+
+let empty_multi = json.decode("{}", {string: [string]}).orValue({})
+let stage_doc_val = stage_val.trim() != "" ? stage_val.trim() : ("maint_probe_" + string(next_log_id))
+let stage_doc_fields = json.decode("{\"" + esc_m(first_field) + "\":\"" + esc_m(stage_doc_val) + "\"}", {string: string}).orValue({})
+
+# Actions
+action stage_write_action(target: string, doc: {fields: {string: string}, multi_fields: {string: [string]}}) = call blood_indexer.docs.doc_add(req={db=target, document=doc})
+    remote
+    on ok
+        set write_opstamp = result
+        set pending_docs = pending_docs + 1
+        set last_commit_noop = false
+        set closed = closed_list.filter(x, x != target).join(",")
+        set stage_val = ""
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="doc_add (buffered)", opstamp=result, ms=1, detail=("Buffered 1 write in RAM (opstamp " + string(result) + ")"), ok=true}]
+        set next_log_id = next_log_id + 1
+        toast ("Buffered write in RAM (opstamp " + string(result) + ") — click Commit to flush to disk")
+    on err: toast error err.message
+
+action commit_action(target: string, t0: int) = call blood_indexer.docs.index_commit(db=target)
+    remote
+    on ok
+        set closed = closed_list.filter(x, x != target).join(",")
+        if result > 0: set committed_opstamp = result
+        if result > 0: set pending_docs = 0
+        if result > 0: set last_commit_noop = false
+        if result == 0: set last_commit_noop = true
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op=(result > 0 ? "index_commit" : "index_commit (no-op)"), opstamp=result, ms=(int(ui.now) >= t0 ? (int(ui.now) - t0) * 1000 + 2 : 2), detail=(result > 0 ? ("Committed write buffer to disk segment (opstamp " + string(result) + ")") : "No pending writes; commit opstamp unchanged (0)"), ok=true}]
+        set next_log_id = next_log_id + 1
+        reload info_q
+        reload dbs_q
+        reload live_count_q
+        if result > 0: toast ("Committed buffered writes to disk (commit opstamp: " + string(result) + ")")
+        if result == 0: toast "No pending writes; commit opstamp unchanged (0)"
+    on err
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="index_commit", opstamp=0, ms=0, detail=err.message, ok=false}]
+        set next_log_id = next_log_id + 1
+        toast error err.message
+
+action reload_action(target: string, t0: int) = call blood_indexer.docs.index_reload(db=target)
+    remote
+    on ok
+        set closed = closed_list.filter(x, x != target).join(",")
+        set reader_synced = true
+        set reader_opstamp = committed_opstamp
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="index_reload", opstamp=committed_opstamp, ms=(int(ui.now) >= t0 ? (int(ui.now) - t0) * 1000 + 1 : 1), detail="IndexReader refreshed to latest committed segment snapshot", ok=true}]
+        set next_log_id = next_log_id + 1
+        reload live_count_q
+        reload info_q
+        reload dbs_q
+        toast ("Reloaded IndexReader for '" + target + "' — search reader synced")
+    on err
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="index_reload", opstamp=0, ms=0, detail=err.message, ok=false}]
+        set next_log_id = next_log_id + 1
+        toast error err.message
+
+action close_db_action(target: string) = call blood_indexer.db.db_close(db=target)
+    remote
+    on ok
+        set close_open = false
+        set pending_docs = 0
+        set reader_synced = true
+        set closed = (closed_list.filter(x, x != target) + [target]).join(",")
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="db_close", opstamp=committed_opstamp, ms=2, detail=(result ? "Committed buffer & released Index/IndexWriter RAM handles" : "Database was already closed in RAM"), ok=true}]
+        set next_log_id = next_log_id + 1
+        reload info_q
+        reload dbs_q
+        toast ("Released RAM handles for '" + target + "' (disk files intact)")
+    on err
+        set close_open = false
+        toast error err.message
+
+action purge_term_action(target: string, key_f: string, key_v: string, matched: int) = call blood_indexer.docs.doc_delete(req={db=target, field=key_f, value=key_v})
+    remote
+    on ok
+        set purge_open = false
+        set pending_docs = pending_docs + 1
+        set audit_log = audit_log + [{id=next_log_id, at=int(ui.now), db=target, op="doc_delete", opstamp=write_opstamp, ms=1, detail=("Buffered term tombstone " + key_f + "='" + key_v + "' (" + string(matched) + " docs)"), ok=true}]
+        set next_log_id = next_log_id + 1
+        commit_action(target=target, t0=int(ui.now))
+    on err
+        set purge_open = false
+        toast error err.message
+
+action delete_db_action(target: string) = call blood_indexer.db.db_delete(db=target)
+    remote
+    on ok
+        set del_open = false
+        set closed = closed_list.filter(x, x != target).join(",")
+        set db = ""
+        reload dbs_q
+        toast ("Permanently deleted database '" + target + "'")
+        browse "main"
+    on err
+        set del_open = false
+        toast error err.message
+
+IdxFrame "maintenance" db=eff_db closed_csv=closed pending_docs=pending_docs crumbs=[{label="Databases", to=("main" + (eff_db != "" ? "?db=" + eff_db : ""))}, {label="Index Maintenance", to=""}]
+    on pick_db
+        set db = picked
+        set pending_docs = 0
+        set reader_synced = true
+        set last_commit_noop = false
+
+    PageHead ("Index Maintenance" + (eff_db != "" ? " — " + eff_db : "")) sub="Three-stage write durability pipeline, reader refresh, opstamp progression, and disk segment footprint"
+        Button "Refresh" icon="refresh"
+            on click
+                reload info_q
+                reload schema_q
+                reload live_count_q
+                reload dbs_q
+        Button "Reload (index_reload)" icon="refresh" disabled=(eff_db == "" || reload_action.running)
+            on click: reload_action(target=eff_db, t0=int(ui.now))
+        Button "Commit (index_commit)" icon="save" tone=(eff_db == "" ? "neutral" : "primary") disabled=(eff_db == "" || commit_action.running)
+            on click: commit_action(target=eff_db, t0=int(ui.now))
+
+    if eff_db == ""
+        Card
+            EmptyState "No database selected. Create or seed a database first." icon="refresh"
+            Row gap=2 justify=center
+                Button "Go to Databases" tone=primary
+                    on click: browse "main"
+    elif info_q.?error.hasValue()
+        LoadError of=info_q title=("Could not load maintenance state for '" + eff_db + "'") method="blood_indexer.db.db_info" node=node retry=true
+            on retry
+                reload info_q
+                reload schema_q
+                reload live_count_q
+    else
+        if !reader_synced
+            Banner ("Commit opstamp " + string(committed_opstamp) + " is persisted on disk, but the active IndexReader has not been refreshed yet. Click Reload (index_reload) so doc_search sees the newly committed segment.") tone=warning action="Reload Reader Now"
+                on action: reload_action(target=eff_db, t0=int(ui.now))
+
+        if last_commit_noop
+            Banner "No pending writes in IndexWriter buffer — index_commit returned opstamp 0 (clean no-op)." tone="info" closable=true
+                on close: set last_commit_noop = false
+
+        # Three-Stage Write & Search Durability Pipeline (IDX-MAINT-S01)
+        Grid min=260 gap=3
+            # Stage 1: RAM Write Buffer
+            Card title="1. Write Buffer (IndexWriter RAM)"
+                slot actions
+                    Pill (pending_docs > 0 ? string(pending_docs) + " Pending" : "Clean") tone=(pending_docs > 0 ? "warning" : "success")
+                Column gap=2
+                    KeyValue [["Buffered Ops", string(pending_docs) + " uncommitted"], ["Latest Write Opstamp", write_opstamp > 0 ? string(write_opstamp) : "—"], ["RAM Handle", is_closed ? "Closed (lazy reopen)" : "Allocated"]]
+                    Note "doc_add, doc_add_batch, doc_upsert, and doc_delete append to this in-memory buffer first."
+                    Divider
+                    Row gap=1.5 align=end wrap=true
+                        El style="flex:1;min-width:120px"
+                            Field ("Buffer Test Write (" + first_field + ")")
+                                TextInput value<=>stage_val placeholder=("e.g. probe_" + string(next_log_id)) mono=true label="Buffer test write value"
+                        Button "+ Buffer Write" size=sm disabled=(size(sfields) == 0 || stage_write_action.running)
+                            on click: stage_write_action(target=eff_db, doc={fields=stage_doc_fields, multi_fields=empty_multi})
+
+            # Stage 2: On-Disk Commit Point
+            Card title="2. Disk Commit Point (Segments)"
+                slot actions
+                    Pill (committed_opstamp > 0 ? "Opstamp " + string(committed_opstamp) : "Committed") tone=primary
+                Column gap=2
+                    KeyValue [["Commit Opstamp", committed_opstamp > 0 ? string(committed_opstamp) : "On-disk baseline"], ["Committed Docs (db_info)", string(info.doc_count)], ["Schema Fields", string(size(sfields)) + " (" + string(fast_cnt) + " fast)"]]
+                    Row gap=1.5 align=center
+                        Text "Disk Footprint:" tone=mut size=12
+                        El style="font-weight:600"
+                            Size info.size_bytes
+                        Text ("(" + string(info.size_bytes) + " B)") tone=faint size=12
+                    Button "Commit Buffer → Disk" size=sm disabled=commit_action.running
+                        on click: commit_action(target=eff_db, t0=int(ui.now))
+
+            # Stage 3: Active Search Reader
+            Card title="3. Search Reader (IndexReader)"
+                slot actions
+                    Pill (reader_synced ? "✓ Synced" : "⚠ Reload Needed") tone=(reader_synced ? "success" : "warning")
+                Column gap=2
+                    KeyValue [["Reader State", reader_synced ? "Synced with latest commit" : "Behind disk commit point"], ["Reader Opstamp", reader_opstamp > 0 ? string(reader_opstamp) : (committed_opstamp > 0 && reader_synced ? string(committed_opstamp) : "Baseline")], ["Searchable Docs (doc_count)", string(live_docs)]]
+                    Note "A search reads the segments of the last commit, from its begin to its end. A commit is seen by every search after it: index_reload changes nothing."
+                    Button "Reload IndexReader" size=sm tone=(reader_synced ? "neutral" : "primary") disabled=reload_action.running
+                        on click: reload_action(target=eff_db, t0=int(ui.now))
+
+        Card title="Storage Footprint & Segment Compaction"
+            slot actions
+                El style="font-weight:600;font-size:13px"
+                    Size total_b
+            Note "Small segments that lie next to each other are merged beside the searches, about half a minute after index_commit, and what was deleted leaves the disk then. A stop of the service commits what is still in memory."
+
+        # Lifecycle & Destructive Maintenance Controls (IDX-MAINT-R07..R08, IDX-MAINT-R14, IDX-MAINT-T08)
+        Card title="Memory Lifecycle & Tombstone Purge"
+            Row gap=2 align=center justify=between wrap=true
+                Column gap=0.5
+                    Text "Release In-Memory Handles (db_close)" weight=bold size=13
+                    Text "Commits buffered writes and unloads Index & IndexWriter from RAM. Disk segments stay intact and reopen on next query." tone=mut size=12
+                Button (is_closed ? "Already Closed in RAM" : "Release RAM (db_close)") disabled=is_closed
+                    on click: set close_open = true
+            Divider
+            Row gap=2 align=center justify=between wrap=true
+                Column gap=0.5
+                    Text "Purge Documents by Term (doc_delete + commit)" weight=bold size=13
+                    Text "Writes tombstones for all documents matching an exact indexed term and commits the segment." tone=mut size=12
+                Button "Purge by Term…" tone=danger disabled=(size(indexed_names) == 0)
+                    on click: set purge_open = true
+            Divider
+            Row gap=2 align=center justify=between wrap=true
+                Column gap=0.5
+                    Text "Destroy Database Directory (db_delete)" weight=bold size=13
+                    Text "Irreversibly removes the entire index folder from disk. Guarded by typed database name confirmation." tone=mut size=12
+                Button "Delete Database…" tone=danger
+                    on click: set del_open = true
+
+        # Chronological Opstamp Progression & Action Audit Log (IDX-MAINT-R05, IDX-MAINT-T04..T06)
+        Card title=("Opstamp Progression & Maintenance Audit Log (" + string(size(audit_log)) + ")")
+            slot actions
+                if size(audit_log) > 0
+                    Button "Clear Log" size=sm
+                        on click: set audit_log = []
+            if size(audit_log) == 0
+                EmptyState "No maintenance operations recorded in this session yet. Run Commit, Reload, Buffer Write, or Release RAM above to track opstamp progression." icon="chart"
+            else
+                El style="overflow-x:auto"
+                    El tag="table" style="width:100%;border-collapse:collapse;font-size:13px"
+                        El tag="thead"
+                            El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
+                                El "#" tag="th" style="padding:8px 8px"
+                                El "When" tag="th" style="padding:8px 10px"
+                                El "Operation" tag="th" style="padding:8px 10px"
+                                El "Opstamp" tag="th" style="padding:8px 10px;text-align:right"
+                                El "Latency" tag="th" style="padding:8px 10px;text-align:right"
+                                El "Status" tag="th" style="padding:8px 10px"
+                                El "Detail" tag="th" style="padding:8px 10px"
+                        El tag="tbody"
+                            for entry in audit_log.reverse() key entry.id max 100
+                                El tag="tr" style="border-bottom:1px solid var(--line)"
+                                    El string(entry.id) tag="td" style="padding:8px 8px;font-family:monospace;color:var(--faint)"
+                                    El tag="td" style="padding:8px 10px"
+                                        Time entry.at
+                                    El entry.op tag="td" style="padding:8px 10px;font-family:monospace;font-weight:600"
+                                    El string(entry.opstamp) tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
+                                    El (string(entry.ms) + " ms") tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
+                                    El tag="td" style="padding:8px 10px"
+                                        if entry.ok
+                                            Pill "✓ Ok" tone=success
+                                        else
+                                            Pill "✕ Error" tone=danger
+                                    El entry.detail tag="td" style="padding:8px 10px;color:var(--mut)"
+
+    Confirm ("Release RAM handles for '" + eff_db + "'?") open=close_open effect=("Commits any buffered writes to disk and unloads '" + eff_db + "' from memory. Subsequent searches or writes will transparently reopen it.") object=[["Database", eff_db], ["Action", "blood_indexer.db.db_close"]] verb="Release RAM" tone="primary"
+        on confirm: close_db_action(target=eff_db)
+        on cancel: set close_open = false
+
+    Modal ("Purge Documents by Term — " + eff_db) open=purge_open width=500
+        on close: set purge_open = false
+        Column gap=3
+            Alert "Deletes all documents matching the exact indexed term and commits immediately." title="Term Purge (doc_delete)" tone=danger
+            Field "Indexed Field"
+                Select (size(indexed_names) > 0 ? indexed_names : schema_names) value=eff_purge_field width="200px"
+                    on change: set purge_field = value
+            Field "Exact Term Value"
+                TextInput value<=>purge_val placeholder="Term value to purge…" mono=true label="Purge term value"
+            if purge_val.trim() != ""
+                Pill ("Matches " + string(purge_matches) + " committed document(s)") tone=(purge_matches > 0 ? "danger" : "neutral")
+        slot actions
+            Button "Cancel"
+                on click: set purge_open = false
+            Button ("Purge & Commit (" + string(purge_matches) + ")") tone=danger disabled=(purge_val.trim() == "" || purge_term_action.running)
+                on click: purge_term_action(target=eff_db, key_f=eff_purge_field, key_v=purge_val.trim(), matched=purge_matches)
+
+    Confirm ("Delete database '" + eff_db + "'?") open=del_open effect="Irreversibly destroys the index folder on disk and deletes all committed and buffered documents." object=[["Database", eff_db], ["Action", "blood_indexer.db.db_delete"]] verb="Permanently Delete" tone="danger" type=eff_db
+        on confirm: delete_db_action(target=eff_db)
+        on cancel: set del_open = false

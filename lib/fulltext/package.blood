@@ -1,0 +1,9 @@
+/// A full-text index on disk: documents in, the best ones for a question out.
+Package {
+    name: "fulltext"
+    deps: [
+        Dep { name: "words", source: .Path { path: "../words" } },
+        Dep { name: "segments", source: .Path { path: "../segments" } },
+        Dep { name: "regex", source: .Blood },
+    ]
+}

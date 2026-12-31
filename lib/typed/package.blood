@@ -1,0 +1,8 @@
+/// The values of an index as text, as Rust and its serde_json write and read them: a caller of the service sees only text.
+Package {
+    name: "typed"
+    deps: [
+        Dep { name: "words", source: .Path { path: "../words" } },
+        Dep { name: "segments", source: .Path { path: "../segments" } },
+    ]
+}

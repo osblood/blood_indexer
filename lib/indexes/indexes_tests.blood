@@ -1,0 +1,117 @@
+namespace indexes
+
+priv fn schema() -> Vec<segments.Field> { [segments.Field { name: "id", kind: .Text, stored: true, indexed: true }] }
+priv fn doc(id: str) -> segments.Doc { segments.Doc { values: [(0, .Text { text: id.clone() })] } }
+priv fn word(id: str) -> fulltext.Query { .Term { field: 0, word: std.bytes.of_str(id), counted: false } }
+
+priv fn put(a: Indexes, name: str, id: str) needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    let r: Result<u64, segments.Broken> = a.with(name, { x => try { x.add([doc(id)])? } })?
+    let _ = r?
+}
+priv fn commit(a: Indexes, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { NotThere, segments.Broken } {
+    let r: Result<u64, segments.Broken> = a.with(name, { x => try { x.commit(1)? } })?
+    let _ = r?
+}
+/// How it ended.
+priv fn made(a: Indexes, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { a.create(name, schema(), { _ => .None })?; "made" } catch { Exists { .. } => "exists", segments.Broken { .. } => "broken" }
+}
+priv fn deleted(a: Indexes, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { a.delete(name)?; "deleted" } catch { NotThere { .. } => "not there", segments.Broken { .. } => "broken" }
+}
+priv fn was_put(a: Indexes, name: str, id: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { put(a, name, id)?; "put" } catch { NotThere { .. } => "not there", segments.Broken { .. } => "broken" }
+}
+priv fn closed(a: Indexes, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { if a.close_one(name, 1)? { "closed" } else { "was closed" } } catch { NotThere { .. } => "not there", segments.Broken { .. } => "broken" }
+}
+priv fn is_open(a: Indexes, name: str) -> bool { a.open_ones().contains(name) }
+
+test "make, close, open again, delete" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = Indexes.new("/x", fulltext.Settings {})
+        defer Indexes.close(move a)
+        a.create("one", schema(), { _ => .None })?
+        assert made(a, "one") == "exists"
+        put(a, "one", "a")?
+        assert a.close_one("one", 1)?
+        assert !is_open(a, "one")
+        // It is on the disk now, and to ask what is in it does not open it.
+        assert a.info("one")?.docs == 1
+        assert a.list().len() == 1
+        assert !is_open(a, "one")
+        assert !a.close_one("one", 1)?
+        assert made(a, "one") == "exists"
+        put(a, "one", "b")?
+        assert is_open(a, "one")
+        assert a.close_all(1).is_empty()
+        assert a.info("one")?.docs == 2
+        a.delete("one")?
+        assert deleted(a, "one") == "not there"
+        assert was_put(a, "one", "c") == "not there"
+        assert closed(a, "one") == "not there"
+        assert a.list().is_empty()
+        a.create("one", schema(), { _ => .None })?
+        assert a.info("one")?.docs == 0
+    }
+}
+
+test "nothing is left of an index that could not be filled" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = Indexes.new("/x", fulltext.Settings {})
+        defer Indexes.close(move a)
+        let end = try { a.create("one", schema(), { _ => .Some(segments.Broken { text: "no" }) })?; "made" } catch { Exists { .. } => "exists", segments.Broken { text } => text.clone() }
+        assert end == "no"
+        assert a.list().is_empty()
+        a.create("one", schema(), { _ => .None })?
+        assert a.list().len() == 1
+    }
+}
+
+test "the ones used longest ago close, but not one with changes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = Indexes.new("/x", fulltext.Settings {})
+        defer Indexes.close(move a)
+        a.create("n0", schema(), { _ => .None })?
+        put(a, "n0", "waits")?
+        for i in 1..MOST_OPEN + 6 { a.create("n$i", schema(), { _ => .None })?; put(a, "n$i", "d$i")?; commit(a, "n$i")? }
+        assert a.open_ones().len() == MOST_OPEN
+        assert is_open(a, "n0")
+        assert !is_open(a, "n1")
+        assert is_open(a, "n${MOST_OPEN + 5}")
+        assert a.list().len() == MOST_OPEN + 6
+        // One that was closed is there as before.
+        assert a.with("n1", { x => x.docs() })? == 1
+        assert is_open(a, "n1")
+        assert !is_open(a, "n7")
+    }
+}
+
+test "many at once: write, close, delete and make" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = Indexes.new("/x", fulltext.Settings { settle_ms: 0 })
+        defer Indexes.close(move a)
+        a.create("keep", schema(), { _ => .None })?
+        let bad = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for t in 0u64..6 {
+                tasks.push_linear(fork {
+                    for i in 0u64..40 {
+                        if was_put(a, "keep", "t${t}_$i") != "put" { let _ = bad.fetch_add(1, .AcqRel) }
+                        if t == 0 && i % 5 == 0 { if closed(a, "keep") == "broken" || closed(a, "keep") == "not there" { let _ = bad.fetch_add(1, .AcqRel) } }
+                        if t == 1 { let _ = a.merge(1000) }
+                        // Another one may have made or deleted it, but nothing may break.
+                        if t > 1 { if made(a, "comes_and_goes") == "broken" || was_put(a, "comes_and_goes", "x") == "broken" || deleted(a, "comes_and_goes") == "broken" { let _ = bad.fetch_add(1, .AcqRel) } }
+                    }
+                })
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+        commit(a, "keep")?
+        assert bad.load(.Acquire) == 0
+        assert a.with("keep", { x => x.docs() })? == 240
+        let n: u64 = a.with("keep", { x => try { x.count(word("t5_39"))? } catch { fulltext.Refused { .. } => 98, segments.Broken { .. } => 99 } })?
+        assert n == 1
+    }
+}

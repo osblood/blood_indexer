@@ -1,0 +1,38 @@
+# hero_indexer.docs — document write types (all values coerced from text)
+
+# Field belongs in fields OR multi_fields, not both; "" leaves non-text fields unset
+Document = {
+  fields:       {str: str}   # field → value
+  multi_fields: {str: [str]} # field → multi values (matches any)
+}
+
+DocAddReq = {
+  db:       str
+  document: Document
+}
+
+# Validated whole: one invalid doc rejects entire batch
+DocAddBatchReq = {
+  db:        str
+  documents: [Document]
+}
+
+DocAddBatchResult = {
+  count:   u32 # 0=empty batch
+  opstamp: u64 # 0=empty batch
+}
+
+# Tokenized text fields match single tokens, not full string
+DocDeleteReq = {
+  db:    str
+  field: str # must exist in schema
+  value: str # coerced to field type
+}
+
+# Atomic delete+add; field must be indexed str/u64/i64 and present in document with value
+DocUpsertReq = {
+  db:       str
+  field:    str      # must exist in schema
+  value:    str      # coerced to field type
+  document: Document
+}

@@ -1,0 +1,30 @@
+# hero_indexer.system — service health, stats & shutdown (/api/system/rpc on rpc.sock)
+
+PingResult = {
+  status:  str # "ok"
+  version: str # crate version x.y.z
+}
+
+SystemStats = {
+  uptime_secs: u64 # s
+  databases:   u32 # every database
+  total_docs:  u64 # committed docs across every database
+}
+
+# JSON-RPC -32001 (caller not box/admin)
+Forbidden = {
+  message: str
+}
+
+service IndexerSystemService {
+  version:     "0.2.0"
+  description: "hero_indexer system / server operations"
+
+  # ── Server lifecycle ────────────────────────────────────────────────────────
+  ping()            -> PingResult
+  system_stats()    -> SystemStats
+
+  # admin only; commits open indexes then exits
+  system_shutdown() -> bool
+  error: Forbidden
+}

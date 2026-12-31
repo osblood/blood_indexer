@@ -1,0 +1,239 @@
+namespace fulltext
+
+priv fn test_schema() -> Vec<segments.Field> {
+    [segments.Field { name: "id", kind: .Text, stored: true, indexed: true },
+     segments.Field { name: "body", kind: .Text, cutter: .Default, places: true, stored: true, indexed: true },
+     segments.Field { name: "n", kind: .I64, stored: true, indexed: true, fast: true },
+     segments.Field { name: "m", kind: .U64, indexed: true }]
+}
+
+/// A document and what a search must know of it.
+priv struct Known { priv id: u64, priv words: Vec<str>, priv n: Option<i64>, priv m: u64 }
+
+priv fn known(i: u64) -> Known {
+    let words: Vec<str> = []
+    for j in 0..std.hash.mix64(i) % 30 { let r = std.hash.mix64(i * 1000 + j); words.push("w${(r % 9) * ((r >> 32) % 9)}") }
+    Known { id: i, words, n: if i % 7 == 0 { .None } else { .Some((std.hash.mix64(i + 5) % 50).to_i64() - 25) }, m: i % 13 }
+}
+
+priv fn doc_of(k: Known) -> segments.Doc {
+    let doc = segments.Doc { values: [(0, .Text { text: "d${k.id}" }), (1, .Text { text: spaced(k.words) }), (3, .U64 { n: k.m })] }
+    if k.n is .Some(n) { doc.values.push((2, .I64 { n })) }
+    doc
+}
+
+priv fn spaced(words: Vec<str>) -> str { let s = ""; for x in words { s.push(x); s.push(" ") }; s }
+
+priv fn w(s: str) -> Query { .Term { field: 1, word: std.bytes.of_str(s), counted: true } }
+priv fn times(k: Known, s: str) -> u64 { let n: u64 = 0; for x in k.words { if x == s { n += 1 } }; n }
+
+/// The scores by the book, without an index.
+priv struct Book { priv all: Vec<Known>, priv mean: f64 }
+
+priv fn book(all: Vec<Known>) -> Book {
+    let sum: u64 = 0
+    for k in all { sum += k.words.len() }
+    Book { all: all.clone(), mean: sum.to_f64() / all.len().to_f64() }
+}
+
+priv fn worth(b: Book, k: Known, s: str) -> f64 {
+    let with: u64 = 0
+    for x in b.all { if times(x, s) > 0 { with += 1 } }
+    let tf = times(k, s).to_f64()
+    if tf == 0.0 { return 0.0 }
+    let idf = std.f64.ln(1.0 + (b.all.len().to_f64() - with.to_f64() + 0.5) / (with.to_f64() + 0.5))
+    idf * 2.2 * tf / (tf + 1.2 * (0.25 + 0.75 * k.words.len().to_f64() / b.mean))
+}
+
+/// `fits` with a score below zero: not found.
+priv fn by_book(b: Book, most: u64, value: Known -> f64) -> (u64, Vec<(str, f64)>) {
+    let found: Vec<(str, f64)> = []
+    for k in b.all { let v = value(k); if v >= 0.0 { found.push(("d${k.id}", v)) } }
+    found.sort_by({ x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { .Equal } })
+    let n = found.len()
+    found.truncate(most)
+    (n, move found)
+}
+
+priv fn check(x: Index, q: Query, most: u64, want: (u64, Vec<(str, f64)>)) needs { std.sys.Fs } fails { Refused, segments.Broken } {
+    let got = x.search(q, 0, most, .None)?
+    assert got.total == want.0
+    assert x.count(q)? == want.0
+    assert got.hits.len() == want.1.len()
+    for i in 0..got.hits.len() {
+        let (s, doc) = got.hits[i]
+        let id = std.bytes.to_str(doc.values[0].1.word().view_of()) ?? ""
+        assert std.f64.abs(s.to_f64() - want.1[i].1) < 0.00002
+        // With the same score up to the last bits the order can differ from that of the book.
+        let same = id == want.1[i].0
+        for j in 0..want.1.len() { if want.1[j].0 == id && std.f64.abs(want.1[j].1 - want.1[i].1) < 0.00002 { same = true } }
+        assert same || i + 1 == got.hits.len() || std.f64.abs(want.1[i].1 - want.1[want.1.len() - 1].1) < 0.00002
+    }
+}
+
+priv fn filled(dir: str, from: u64, to: u64, commits: u64) -> Index needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    let x = Index.create(dir, test_schema(), Settings { settle_ms: 0 })?
+    let step = (to - from) / commits
+    for c in 0..commits {
+        let _ = x.add([doc_of(known(i)) for i in from + c * step..from + (c + 1) * step]) catch { e => { Index.close(move x); fail e } }
+        let _ = x.commit(c) catch { e => { Index.close(move x); fail e } }
+    }
+    x
+}
+
+test "words, one and many, as by the book" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for commits in [1u64, 4] {
+            let x = filled("/i$commits", 0, 1200, commits)?
+            defer Index.close(move x)
+            let b = book([known(i) for i in 0..1200])
+            for s in ["w1", "w0", "w64", "w49", "none"] { check(x, w(s), 10, by_book(b, 10, { k => if times(k, s) == 0 { -1.0 } else { worth(b, k, s) } }))? }
+            for (p, q) in [("w1", "w0"), ("w64", "w49"), ("w0", "w56"), ("w25", "none")] {
+                check(x, .Bool { must: [], should: [w(p), w(q)], must_not: [] }, 10, by_book(b, 10, { k => if times(k, p) + times(k, q) == 0 { -1.0 } else { worth(b, k, p) + worth(b, k, q) } }))?
+                check(x, .Bool { must: [w(p), w(q)], should: [], must_not: [] }, 10, by_book(b, 10, { k => if times(k, p) * times(k, q) == 0 { -1.0 } else { worth(b, k, p) + worth(b, k, q) } }))?
+                check(x, .Bool { must: [w(p)], should: [w(q)], must_not: [] }, 10, by_book(b, 10, { k => if times(k, p) == 0 { -1.0 } else { worth(b, k, p) + worth(b, k, q) } }))?
+                check(x, .Bool { must: [w(p)], should: [], must_not: [w(q)] }, 1200, by_book(b, 1200, { k => if times(k, p) == 0 || times(k, q) > 0 { -1.0 } else { worth(b, k, p) } }))?
+            }
+            check(x, .Boost { query: [w("w2")], by: 2.5 }, 5, by_book(b, 5, { k => if times(k, "w2") == 0 { -1.0 } else { 2.5 * worth(b, k, "w2") } }))?
+        }
+    }
+}
+
+test "every document counts for one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let x = filled("/i", 0, 300, 3)?
+        defer Index.close(move x)
+        let b = book([known(i) for i in 0..300])
+        check(x, .All, 7, by_book(b, 7, { _ => 1.0 }))?
+        check(x, .Range { field: 2, low: segments.order_of_i64(-3), high: segments.order_of_i64(9) }, 9, by_book(b, 9, { k => match k.n { .Some(n) => if n >= -3 && n <= 9 { 1.0 } else { -1.0 }, .None => -1.0 } }))?
+        check(x, .Range { field: 3, low: 4, high: 6 }, 9, by_book(b, 9, { k => if k.m >= 4 && k.m <= 6 { 1.0 } else { -1.0 } }))?
+        check(x, .Bool { must: [w("w3"), .All], should: [], must_not: [.Range { field: 3, low: 0, high: 5 }] }, 9,
+            by_book(b, 9, { k => if times(k, "w3") > 0 && k.m > 5 { worth(b, k, "w3") } else { -1.0 } }))?
+        check(x, .Bool { must: [.All], should: [w("w3")], must_not: [] }, 9, by_book(b, 9, { k => 1.0 + worth(b, k, "w3") }))?
+        check(x, .Nothing, 9, (0, []))?
+        check(x, .Bool { must: [], should: [], must_not: [w("w3")] }, 9, (0, []))?
+        assert x.search(.All, 299, 5, .None)?.hits.len() == 1
+        assert x.search(.All, 300, 5, .None)?.total == 300
+    }
+}
+
+test "words that are like something" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let x = filled("/i", 0, 300, 2)?
+        defer Index.close(move x)
+        let b = book([known(i) for i in 0..300])
+        for (q, fits) in [
+            (Query.Prefix { field: 1, text: "w4" }, ["w4", "w40", "w42", "w48", "w49"]),
+            (Query.Pattern { field: 1, pattern: "w[34]8?" }, ["w3", "w4", "w38", "w48", "w48"]),
+            (Query.Fuzzy { field: 1, text: "w49", distance: 0, prefix: false }, ["w49", "w49", "w49", "w49", "w49"]),
+        ] {
+            check(x, q, 9, by_book(b, 9, { k => for f in fits { if times(k, f) > 0 { return 1.0 } }; -1.0 }))?
+        }
+        for (text, distance) in [("w49", 1u8), ("w4", 1), ("x12", 2), ("w", 1), ("12", 2)] {
+            check(x, .Fuzzy { field: 1, text: text.clone(), distance, prefix: false }, 9, by_book(b, 9, { k => for s in k.words { if steps(s, text) <= distance.to_u64() { return 1.0 } }; -1.0 }))?
+        }
+        let no: Option<u64> = try x.count(.Pattern { field: 1, pattern: "^w" })
+        assert no is .None
+    }
+}
+
+/// Levenshtein, the plain way.
+priv fn steps(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let n = corner + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            corner = row[j + 1]
+            if row[j] + 1 < n { n = row[j] + 1 }
+            if corner + 1 < n { n = corner + 1 }
+            row[j + 1] = n
+        }
+    }
+    row[b.len()]
+}
+
+test "phrases" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let x = filled("/i", 0, 900, 2)?
+        defer Index.close(move x)
+        for (a, c) in [("w0", "w1"), ("w0", "w0"), ("w12", "w6")] {
+            let n: u64 = 0
+            for i in 0..900 { let k = known(i); let hit = false; for j in 1..k.words.len() { if k.words[j - 1] == a && k.words[j] == c { hit = true } }; if hit { n += 1 } }
+            assert n > 0
+            assert x.count(.Phrase { field: 1, words: [(0, std.bytes.of_str(a)), (1, std.bytes.of_str(c))], slop: 0 })? == n
+        }
+        let all: u64 = 0
+        for i in 0..900 { let k = known(i); for j in 2..k.words.len() { if k.words[j - 2] == "w0" && k.words[j - 1] == "w4" && k.words[j] == "w0" { all += 1; break } } }
+        assert x.count(.Phrase { field: 1, words: [(0, std.bytes.of_str("w0")), (1, std.bytes.of_str("w4")), (2, std.bytes.of_str("w0"))], slop: 0 })? == all
+        assert all > 0
+    }
+}
+
+/// Documents go and one is replaced; gives what is left.
+priv fn thin_out() -> Book needs { std.sys.Fs, std.tasks.Tasks } fails { Refused, segments.Broken } {
+    let x = filled("/i", 0, 1000, 10)?
+    defer Index.close(move x)
+    for i in 0..1000 { if i % 4 == 1 { let _ = x.remove(0, std.bytes.of_str("d$i")) } }
+    let _ = x.replace(0, std.bytes.of_str("d8"), doc_of(Known { id: 8, words: ["fresh"], n: .Some(99), m: 77 }))?
+    assert x.count(.All)? == 1000
+    assert x.commit(1)? > 0 && x.commit(1)? == 0
+    assert x.count(.All)? == 750
+    assert x.count(w("fresh"))? == 1
+    assert x.count(.Term { field: 0, word: std.bytes.of_str("d5"), counted: false })? == 0
+    assert x.merge(100)? && !x.merge(100)?
+    assert x.count(.All)? == 750
+    let left = book([known(i) for i in 0..1000 if i % 4 != 1])
+    for k in mut left.all { if k.id == 8 { k = Known { id: 8, words: ["fresh"], n: .Some(99), m: 77 } } }
+    left = book(left.all)
+    // Now that what went is merged away the scores are those of an index that never had it.
+    check(x, w("w2"), 10, by_book(left, 10, { k => if times(k, "w2") == 0 { -1.0 } else { worth(left, k, "w2") } }))?
+    let down = x.search(.All, 0, 3, .Some(Sort { field: 2, down: true }))?
+    assert down.hits[0].1.values[0].1.word() == std.bytes.of_str("d8")
+    let _ = x.add([doc_of(known(5000))])?
+    left
+}
+
+test "documents go, are replaced, and stay so after a merge and a start" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let left = thin_out()?
+        let y = Index.open("/i", Settings {})?
+        defer Index.close(move y)
+        // What was not committed is gone.
+        assert y.count(.All)? == 750
+        check(y, w("w2"), 10, by_book(left, 10, { k => if times(k, "w2") == 0 { -1.0 } else { worth(left, k, "w2") } }))?
+        let again: Option<Index> = try Index.open("/i", Settings {})
+        match move again { .Some(z) => { Index.close(move z); assert false }, .None => () }
+    }
+}
+
+test "a document that is removed before the commit" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // So little memory that each document gets a segment.
+        let x = Index.create("/i", test_schema(), Settings { memory: 1 })?
+        defer Index.close(move x)
+        let _ = x.add([doc_of(known(1)), doc_of(known(2))])?
+        let _ = x.remove(0, std.bytes.of_str("d1"))
+        let _ = x.add([doc_of(known(1)), doc_of(known(3))])?
+        let _ = x.replace(0, std.bytes.of_str("d3"), doc_of(known(3)))?
+        let _ = x.commit(1)?
+        let all = x.search(.All, 0, 10, .None)?
+        assert all.total == 3
+        assert [std.bytes.to_str(d.values[0].1.word().view_of()) ?? "" for (_, d) in all.hits] == ["d2", "d1", "d3"]
+    }
+}
+
+test "in the order of a field, what has no value last" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let x = filled("/i", 0, 200, 2)?
+        defer Index.close(move x)
+        for down in [false, true] {
+            let all: Vec<(bool, i64, u64)> = [match known(i).n { .Some(n) => (false, if down { 0 - n } else { n }, i), .None => (true, 0, i) } for i in 0..200]
+            all.sort()
+            let got = x.search(.All, 5, 190, .Some(Sort { field: 2, down }))?
+            assert got.hits.len() == 190 && got.total == 200
+            for i in 0..190 { assert got.hits[i].1.values[0].1.word() == std.bytes.of_str("d${all[i + 5].2}") }
+        }
+    }
+}

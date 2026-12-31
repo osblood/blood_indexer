@@ -1,0 +1,212 @@
+/// The English stemmer of Snowball 3.1.1 (english.sbl), written by hand for Blood.
+/// Copyright (c) 2001 Dr Martin Porter, 2004-2005 Richard Boulton, 2006-2025 Olly Betts. The licence is in NOTICE.
+///
+/// The rules see letters, so where one is counted the bytes of a letter outside ASCII are taken together.
+namespace words
+
+priv fn is_vowel(c: u8) -> bool { c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' }
+
+/// Where the letter begins that ends at `at`.
+priv fn before(w: [u8], at: u64) -> u64 {
+    let i = at - 1
+    while i > 0 && (w[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+/// Where the letter ends that begins at `at`.
+priv fn after(w: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < w.len && (w[i] & 0xc0) == 0x80 { i += 1 }
+    i
+}
+
+priv fn ends(w: [u8], at: u64, tail: str) -> bool {
+    let n = tail.len()
+    if n > at { return false }
+    for i in 0..n { if w[at - n + i] != tail.byte(i) { return false } }
+    true
+}
+
+/// The longest of `tails` at the end; its number and its length. None of them: the count of `tails`.
+priv fn longest(w: [u8], tails: [str]) -> (u64, u64) {
+    let (which, size): (u64, u64) = (tails.len, 0)
+    for i in 0..tails.len { if tails[i].len() > size && ends(w, w.len, tails[i]) { which = i; size = tails[i].len() } }
+    (which, size)
+}
+
+/// Puts `with` in place of the last `size` bytes.
+priv fn put(mut w: Vec<u8>, size: u64, with: str) {
+    w.truncate(w.len() - size)
+    w.push_str(with)
+}
+
+priv fn has_vowel(w: [u8], to: u64) -> bool {
+    for i in 0..to { if is_vowel(w[i]) { return true } }
+    false
+}
+
+/// A short syllable ends at `at`.
+priv fn short_syllable(w: [u8], at: u64) -> bool {
+    if at > 0 {
+        let c = before(w, at)
+        if c > 0 && !is_vowel(w[c]) {
+            let v = before(w, c)
+            if is_vowel(w[v]) {
+                if v == 0 { return true }
+                if w[c] != 'w' && w[c] != 'x' && w[c] != 'Y' && !is_vowel(w[before(w, v)]) { return true }
+            }
+        }
+    }
+    ends(w, at, "past")
+}
+
+priv const WHOLE: [(str, str); 15] = [("andes", "andes"), ("atlas", "atlas"), ("bias", "bias"), ("cosmos", "cosmos"), ("early", "earli"),
+    ("gently", "gentl"), ("howe", "howe"), ("idly", "idl"), ("news", "news"), ("only", "onli"), ("singly", "singl"), ("skies", "sky"),
+    ("skis", "ski"), ("sky", "sky"), ("ugly", "ugli")]
+priv const REGION: [str; 9] = ["arsen", "commun", "emerg", "gener", "inter", "later", "organ", "past", "univers"]
+
+/// From `at`: behind the first letter that is no vowel and comes after a vowel. None: there is none.
+priv fn behind_first(w: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i < w.len && !is_vowel(w[i]) { i += 1 }
+    if i >= w.len { return .None }
+    while i < w.len && is_vowel(w[i]) { i += 1 }
+    if i >= w.len { return .None }
+    .Some(after(w, i))
+}
+
+/// Makes of a word in lower case its stem.
+pub fn stem(mut w: Vec<u8>) {
+    let letters: u64 = 0
+    for c in w { if (c & 0xc0) != 0x80 { letters += 1 } }
+    if letters < 3 { return () }
+    if w.len() <= 6 {
+        for (word, out) in WHOLE { if w.len() == word.len() && ends(w.view_of(), w.len(), word) { let n = w.len(); put(mut w, n, out); return () } }
+    }
+    // A `y` that is a consonant is written `Y` until the end.
+    if w[0] == '\'' { for i in 1..w.len() { w[i - 1] = w[i] }; w.truncate(w.len() - 1) }
+    let marked = false
+    if w.len() > 0 && w[0] == 'y' { w[0] = 'Y'; marked = true }
+    for i in 1..w.len() { if w[i] == 'y' && is_vowel(w[i - 1]) { w[i] = 'Y'; marked = true } }
+    let (p1, p2) = (w.len(), w.len())
+    let first: Option<u64> = .None
+    for r in REGION { if w.len() >= r.len() && ends(w.view_of(), r.len(), r) { first = .Some(r.len()) } }
+    if first is .None { first = behind_first(w.view_of(), 0) }
+    if first is .Some(a) { p1 = a; if behind_first(w.view_of(), a) is .Some(b) { p2 = b } }
+    plural(mut w)
+    past(mut w, p1)
+    let n = w.len()
+    if n > 1 && (w[n - 1] == 'y' || w[n - 1] == 'Y') {
+        let c = before(w.view_of(), n - 1)
+        if c > 0 && !is_vowel(w[c]) { w[n - 1] = 'i' }
+    }
+    longer(mut w, p1)
+    shorter(mut w, p1, p2)
+    last(mut w, p1, p2)
+    if marked { for i in 0..w.len() { if w[i] == 'Y' { w[i] = 'y' } } }
+}
+
+priv fn plural(mut w: Vec<u8>) {
+    let (_, s) = longest(w.view_of(), ["'", "'s'", "'s"])
+    if s > 0 { w.truncate(w.len() - s) }
+    match longest(w.view_of(), ["sses", "ied", "ies", "ss", "us", "s"]) {
+        (0, _) => put(mut w, 4, "ss"),
+        (1, _) | (2, _) => {
+            let rest = w.len() - 3
+            // More than one letter before it.
+            if rest > 0 && before(w.view_of(), rest) > 0 { put(mut w, 3, "i") } else { put(mut w, 3, "ie") }
+        },
+        (5, _) => { let n = w.len() - 1; if n > 0 && has_vowel(w.view_of(), before(w.view_of(), n)) { w.truncate(n) } },
+        _ => (),
+    }
+}
+
+priv fn is_one_of(w: [u8], all: [str]) -> bool {
+    for a in all { if a.len() == w.len && ends(w, w.len, a) { return true } }
+    false
+}
+
+priv fn past(mut w: Vec<u8>, p1: u64) {
+    let (which, size) = longest(w.view_of(), ["eed", "eedly", "ed", "edly", "ingly", "ing"])
+    if size == 0 { return () }
+    let rest = w.len() - size
+    if which < 2 {
+        if p1 <= rest && !is_one_of(w[0..rest], ["succ", "proc", "exc"]) { put(mut w, size, "ee") }
+        return ()
+    }
+    if which == 5 && rest > 0 {
+        if w[rest - 1] == 'y' && rest > 1 && before(w.view_of(), rest - 1) == 0 && !is_vowel(w[0]) { put(mut w, 4, "ie"); return () }
+        if is_one_of(w[0..rest], ["even", "cann", "inn", "earr", "herr", "out"]) { return () }
+    }
+    if !has_vowel(w.view_of(), rest) { return () }
+    w.truncate(rest)
+    match longest(w.view_of(), ["at", "bl", "iz", "bb", "dd", "ff", "gg", "mm", "nn", "pp", "rr", "tt"]) {
+        (_, 0) => if rest == p1 && short_syllable(w.view_of(), rest) { w.push('e') },
+        (0, _) | (1, _) | (2, _) => w.push('e'),
+        _ => if !(rest == 3 && (w[0] == 'a' || w[0] == 'e' || w[0] == 'o')) { w.truncate(rest - 1) },
+    }
+}
+
+priv const LONGER: [(str, str); 23] = [("anci", "ance"), ("enci", "ence"), ("bli", "ble"), ("abli", "able"), ("alli", "al"), ("fulli", "ful"),
+    ("lessli", "less"), ("ousli", "ous"), ("entli", "ent"), ("aliti", "al"), ("biliti", "ble"), ("iviti", "ive"), ("tional", "tion"),
+    ("ational", "ate"), ("alism", "al"), ("ation", "ate"), ("ization", "ize"), ("izer", "ize"), ("ator", "ate"), ("iveness", "ive"),
+    ("fulness", "ful"), ("ousness", "ous"), ("ogist", "og")]
+
+priv fn longest_pair(w: [u8], pairs: [(str, str)]) -> (u64, u64) {
+    let (which, size): (u64, u64) = (pairs.len, 0)
+    for i in 0..pairs.len { let n = pairs[i].0.len(); if n > size && ends(w, w.len, pairs[i].0) { which = i; size = n } }
+    (which, size)
+}
+
+priv fn longer(mut w: Vec<u8>, p1: u64) {
+    let (which, size) = longest_pair(w.view_of(), LONGER)
+    if size > 0 { if p1 <= w.len() - size { put(mut w, size, LONGER[which].1) }; return () }
+    let n = w.len()
+    if ends(w.view_of(), n, "ogi") { if p1 <= n - 3 && ends(w.view_of(), n - 3, "l") { w.truncate(n - 1) }; return () }
+    if ends(w.view_of(), n, "li") && p1 <= n - 2 && n > 2 {
+        match w[n - 3] { 'c' | 'd' | 'e' | 'g' | 'h' | 'k' | 'm' | 'n' | 'r' | 't' => w.truncate(n - 2), _ => () }
+    }
+}
+
+priv const SHORTER: [(str, str); 9] = [("icate", "ic"), ("ative", ""), ("alize", "al"), ("iciti", "ic"), ("ical", "ic"), ("tional", "tion"),
+    ("ational", "ate"), ("ful", ""), ("ness", "")]
+priv const DROPPED: [str; 18] = ["ic", "ance", "ence", "able", "ible", "ate", "ive", "ize", "iti", "al", "ism", "ion", "er", "ous", "ant", "ent",
+    "ment", "ement"]
+
+priv fn shorter(mut w: Vec<u8>, p1: u64, p2: u64) {
+    let (which, size) = longest_pair(w.view_of(), SHORTER)
+    if size > 0 {
+        let from = w.len() - size
+        if p1 <= from && (which != 1 || p2 <= from) { put(mut w, size, SHORTER[which].1) }
+    }
+    let (drop, long) = longest(w.view_of(), DROPPED)
+    if long == 0 || p2 > w.len() - long { return () }
+    let from = w.len() - long
+    if drop == 11 && !(from > 0 && (w[from - 1] == 's' || w[from - 1] == 't')) { return () }
+    w.truncate(from)
+}
+
+priv fn last(mut w: Vec<u8>, p1: u64, p2: u64) {
+    let n = w.len()
+    if n == 0 { return () }
+    if w[n - 1] == 'e' {
+        if p2 <= n - 1 || (p1 <= n - 1 && !short_syllable(w.view_of(), n - 1)) { w.truncate(n - 1) }
+    } else if w[n - 1] == 'l' && p2 <= n - 1 && n > 1 && w[n - 2] == 'l' { w.truncate(n - 1) }
+}
+
+priv fn stem_of(s: str) -> str {
+    let w = std.bytes.of_str(s).view_of().to_vec()
+    stem(mut w)
+    std.bytes.to_str(w.view_of()) ?? "?"
+}
+
+test "stems, as Snowball lists them" {
+    let pairs: [(str, str); 40] = [("consign", "consign"), ("consigned", "consign"), ("consistency", "consist"), ("consolation", "consol"),
+        ("consolingly", "consol"), ("knavish", "knavish"), ("kneeling", "kneel"), ("knightly", "knight"), ("knives", "knive"), ("ties", "tie"),
+        ("cries", "cri"), ("gas", "gas"), ("this", "this"), ("gaps", "gap"), ("kiwis", "kiwi"), ("luxuriated", "luxuri"), ("hopping", "hop"),
+        ("hoping", "hope"), ("dying", "die"), ("generously", "generous"), ("arsenic", "arsenic"), ("proceed", "proceed"), ("agreed", "agre"),
+        ("sky", "sky"), ("skies", "sky"), ("happily", "happili"), ("say", "say"), ("cry", "cri"), ("by", "by"), ("youth", "youth"),
+        ("geologist", "geolog"), ("relational", "relat"), ("conditional", "condit"), ("national", "nation"), ("adoption", "adopt"),
+        ("controlling", "control"), ("rate", "rate"), ("evening", "evening"), ("biologically", "biolog"), ("egged", "egg")]
+    for (a, b) in pairs { assert "$a ${stem_of(a)}" == "$a $b" }
+}

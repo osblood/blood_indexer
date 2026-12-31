@@ -1,0 +1,40 @@
+# hero_indexer.docs — indexing & search RPCs (/api/docs/rpc on rpc.sock; writes buffered until index_commit + index_reload)
+
+service IndexerDocsService {
+  version:     "0.2.0"
+  description: "hero_indexer document indexing & retrieval"
+
+  # ── Documents ───────────────────────────────────────────────────────────────
+  # returns opstamp; buffered
+  doc_add(req: DocAddReq)            -> u64
+  error: db:NotFound | db:InvalidParams
+
+  # atomic validation; buffered
+  doc_add_batch(req: DocAddBatchReq) -> DocAddBatchResult
+  error: db:NotFound | db:InvalidParams
+
+  # buffered; 0 matches is not an error
+  doc_delete(req: DocDeleteReq)      -> bool
+  error: db:NotFound | db:InvalidParams
+
+  # atomic delete+add, returns opstamp; buffered
+  doc_upsert(req: DocUpsertReq)      -> u64
+  error: db:NotFound | db:InvalidParams
+
+  # ── Index maintenance ───────────────────────────────────────────────────────
+  # flushes buffer; returns opstamp (0=nothing pending)
+  index_commit(db: str)              -> u64
+  error: db:NotFound | db:InvalidParams
+
+  # refreshes reader for search
+  index_reload(db: str)              -> bool
+  error: db:NotFound | db:InvalidParams
+
+  # ── Search ──────────────────────────────────────────────────────────────────
+  # ranked page + total
+  doc_search(req: DocSearchReq)      -> DocSearchResult
+  error: db:NotFound | db:InvalidParams
+
+  doc_count(req: DocCountReq)        -> u64
+  error: db:NotFound | db:InvalidParams
+}

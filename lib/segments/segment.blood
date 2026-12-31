@@ -1,0 +1,246 @@
+/// A segment: some documents with all that is needed to find them, in one file that never changes.
+///
+/// ```text
+/// the documents, packed     store.blood
+/// for each field            the lists of its words (postings.blood), its dictionary, its lengths, a byte for each document
+/// for each column           column.blood
+/// the index of the documents
+/// the plan: where all of that is. Its size u32, its crc32c u32, and MAGIC
+/// ```
+///
+/// The file is mapped, so what is read of it is in the cache of the machine and not in the memory of the program.
+namespace segments
+
+priv const MAGIC: u64 = 0x3130_5854_4644_4c42
+
+/// The files are not what they must be, or the disk refuses.
+pub struct Broken { pub text: str }
+
+pub fn trouble(e: std.sys.IoError, at: str) -> Broken { Broken { text: "$at: ${e.kind}" } }
+
+@derive(Copy)
+pub struct FieldPlan {
+    priv indexed: bool = false
+    pub places: bool = false
+    pub words: Dictionary = Dictionary {}
+    /// The byte of each document, or 0 when `length` is that of all of them.
+    pub lengths: u64 = 0
+    pub length: u8 = 0
+    /// All words of the field in all documents.
+    pub tokens: u64 = 0
+    pub column: Column = Column {}
+}
+
+pub linear struct Segment {
+    pub id: u64
+    pub docs: u32
+    pub fields: Vec<FieldPlan>
+    priv store: Store
+    priv map: std.ReadMap
+}
+
+@inline
+pub fn Segment.data(s: Segment) -> [u8] from { s } { s.map.view_of() }
+
+@inline
+pub fn length_at(f: FieldPlan, d: [u8], doc: u32) -> u8 { if f.lengths == 0 { f.length } else { d[f.lengths + doc.to_u64()] } }
+
+pub fn segment_path(dir: str, id: u64) -> str { "$dir/$id.seg" }
+
+// ---- writing
+
+pub linear struct FileOut { priv fd: std.os.Fd, priv path: str, priv body: Vec<u8>, priv written: u64 }
+
+pub fn FileOut.open(path: str) -> FileOut needs { std.sys.Fs } fails { Broken } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail trouble(e, path) }
+    FileOut { fd: move fd, path: path.clone(), body: [], written: 0 }
+}
+
+/// Where the next byte goes.
+@inline
+pub fn FileOut.at(f: FileOut) -> u64 { f.written + f.body.len() }
+
+/// Writes when there is enough to write.
+pub fn FileOut.spill(mut f: FileOut, enough: u64) needs { std.sys.Fs } fails { Broken } {
+    if f.body.len() < enough || f.body.is_empty() { return () }
+    std.sys.Fs.write_all(f.fd, f.body.view_of()) catch { e => fail trouble(e, f.path) }
+    f.written += f.body.len()
+    f.body.clear()
+}
+
+pub fn FileOut.put(mut f: FileOut, bytes: [u8]) needs { std.sys.Fs } fails { Broken } { f.body.push_bytes(bytes); f.spill(1 << 20)? }
+
+/// Everything is on the disk after this.
+pub fn FileOut.close(move f: FileOut) needs { std.sys.Fs } fails { Broken } {
+    let done = try { f.spill(0)?; std.sys.Fs.sync(f.fd, .Stable) catch { e => fail trouble(e, f.path) } }
+    let FileOut { fd, .. } = move f
+    std.sys.Fs.close(move fd) catch { _ => () }
+    done?
+}
+
+pub fn FileOut.drop(move f: FileOut) needs { std.sys.Fs } {
+    let FileOut { fd, path, .. } = move f
+    std.sys.Fs.close(move fd) catch { _ => () }
+    std.sys.Fs.remove(path) catch { _ => () }
+}
+
+/// The length of each document of a field.
+priv fn put_lengths(mut f: FieldPlan, lengths: [u8], mut out: FileOut) needs { std.sys.Fs } fails { Broken } {
+    let same = true
+    for l in lengths { if l != lengths[0] { same = false; break } }
+    if same { f.length = if lengths.len > 0 { lengths[0] } else { 0 }; return () }
+    // Zero stands for no lengths at all, so they never stand there.
+    if out.at() == 0 { out.body.push(0) }
+    f.lengths = out.at()
+    out.put(lengths)?
+}
+
+priv fn put_plan(docs: u32, fields: [FieldPlan], store: Store, mut out: FileOut) needs { std.sys.Fs } fails { Broken } {
+    let p: Vec<u8> = []
+    p.push_u32_le(docs)
+    p.push_u32_le(fields.len.to_u32())
+    p.push_u64_le(store.index)
+    p.push_u64_le(store.blocks)
+    for f in fields {
+        p.push((if f.indexed { 1u8 } else { 0 }) | (if f.places { 2 } else { 0 }) | (if f.column.there { 4 } else { 0 }))
+        p.push(f.length)
+        p.push(f.column.bits.to_u8())
+        for x in [f.words.at, f.words.blocks, f.words.words, f.words.size, f.words.lists, f.lengths, f.tokens, f.column.least, f.column.at, f.column.present] { p.push_u64_le(x) }
+    }
+    out.put(p.view_of())?
+    let tail: Vec<u8> = []
+    tail.push_u32_le(p.len().to_u32())
+    tail.push_u32_le(std.hash.crc32c(p.view_of()))
+    tail.push_u64_le(MAGIC)
+    out.put(tail.view_of())?
+}
+
+// ---- reading
+
+/// The file of a segment for all threads. Memory that is mapped belongs to one thread at a time, so each that reads takes a
+/// [[Segment]] out of here and puts it back; there are as many as there were readers at once.
+pub struct SegmentFile { priv id: u64, priv path: str, priv fields: u64, priv fd: std.os.Fd, priv free: std.sync.Mutex<Vec<Segment>> }
+
+pub fn SegmentFile.open(dir: str, id: u64, schema: Vec<Field>) -> SegmentFile needs { std.sys.Fs } fails { Broken } {
+    let path = segment_path(dir, id)
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail trouble(e, path) }
+    let f = SegmentFile { id, path, fields: schema.len(), fd: move fd, free: std.sync.Mutex.new(std.Vec.new_linear<Segment>()) }
+    let first: Vec<Segment> = std.Vec.new_linear()
+    let s = f.take() catch { e => { first.drain_with({ move s: Segment => Segment.close(move s) }); SegmentFile.close(move f); fail e } }
+    first.push_linear(move s)
+    f.put_back(mut first)
+    first.drain_with({ move s: Segment => Segment.close(move s) })
+    f
+}
+
+pub fn SegmentFile.take(f: SegmentFile) -> Segment needs { std.sys.Fs } fails { Broken } {
+    let free: Option<Segment> = f.free.with { mut all => (try all.pop_linear()).ok() }
+    match move free { .Some(s) => return move s, .None => () }
+    let map = std.sys.Fs.mmap_ro_fd(f.fd) catch { e => fail trouble(e, f.path) }
+    Segment.of(f.id, move map, f.fields) ?? fail Broken { text: "${f.path} is not whole" }
+}
+
+/// Puts back the last one of `from`.
+pub fn SegmentFile.put_back(f: SegmentFile, mut from: Vec<Segment>) {
+    f.free.with { mut all => match move (try from.pop_linear()) { .Ok(s) => all.push_linear(move s), .Err(_) => () } }
+}
+
+/// Works with a segment of it.
+pub fn SegmentFile.look(f: SegmentFile, work: Segment -> ()) needs { std.sys.Fs } fails { Broken } {
+    let one: Vec<Segment> = std.Vec.new_linear()
+    let s = f.take() catch { e => { one.drain_with({ move s: Segment => Segment.close(move s) }); fail e } }
+    one.push_linear(move s)
+    work(one.view_linear()[0])
+    f.put_back(mut one)
+    one.drain_with({ move s: Segment => Segment.close(move s) })
+}
+
+pub fn SegmentFile.close(move f: SegmentFile) needs { std.sys.Fs } {
+    let SegmentFile { fd, free, .. } = move f
+    std.sync.Mutex.into_inner(move free).drain_with({ move s: Segment => Segment.close(move s) })
+    std.sys.Fs.close(move fd) catch { _ => () }
+}
+
+/// A segment for the one who opens it.
+pub fn Segment.open(dir: str, id: u64, schema: Vec<Field>) -> Segment needs { std.sys.Fs } fails { Broken } {
+    let path = segment_path(dir, id)
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail trouble(e, path) }
+    Segment.of(id, move map, schema.len()) ?? fail Broken { text: "$path is not whole" }
+}
+
+priv fn Segment.of(id: u64, move map: std.ReadMap, fields: u64) -> Option<Segment> {
+    let got: Option<(u32, Store, Vec<FieldPlan>)> = read_plan(map.view_of(), fields)
+    let Some((docs, store, fields)) = got else { unmap(move map); return .None }
+    .Some(Segment { id, docs, fields, store, map: move map })
+}
+
+priv fn read_plan(d: [u8], count: u64) -> Option<(u32, Store, Vec<FieldPlan>)> {
+    if d.len < 16 || std.bytes.load_u64_le(d, d.len - 8) != MAGIC { return .None }
+    let size = std.bytes.load_u32_le(d, d.len - 16).to_u64()
+    if size + 16 > d.len || size != 24 + count * 83 { return .None }
+    let p = d[d.len - 16 - size..d.len - 16]
+    if std.hash.crc32c(p) != std.bytes.load_u32_le(d, d.len - 12) { return .None }
+    let fields: Vec<FieldPlan> = []
+    let at: u64 = 24
+    for _ in 0..count {
+        let n: Vec<u64> = [std.bytes.load_u64_le(p, at + 3 + i * 8) for i in 0..10]
+        fields.push(FieldPlan {
+            indexed: p[at] & 1 != 0, places: p[at] & 2 != 0, length: p[at + 1], words: Dictionary { at: n[0], blocks: n[1], words: n[2], size: n[3], lists: n[4] },
+            lengths: n[5], tokens: n[6], column: Column { there: p[at] & 4 != 0, bits: p[at + 2].to_u32(), least: n[7], at: n[8], present: n[9] },
+        })
+        at += 83
+    }
+    .Some((std.bytes.load_u32_le(p, 0), Store { index: std.bytes.load_u64_le(p, 8), blocks: std.bytes.load_u64_le(p, 16) }, move fields))
+}
+
+pub fn Segment.close(move s: Segment) { let Segment { map, .. } = move s; unmap(move map) }
+
+priv fn unmap(move m: std.ReadMap) { std.ReadMap.close(move m) catch { _ => () } }
+
+/// The list of a word of a field. None: no document has it.
+pub fn Segment.find(s: Segment, field: u32, word: [u8]) -> Option<List> {
+    let f = s.fields[field.to_u64()]
+    if !f.indexed { return .None }
+    f.words.find(s.data(), word)
+}
+
+/// The documents before `limit` with this word go from `alive`; empty stands for all documents, and stays when none goes.
+pub fn Segment.clear(s: Segment, field: u32, word: [u8], limit: u32, mut alive: Vec<u64>) {
+    let f = s.fields[field.to_u64()]
+    // A number that has no list is found in its column.
+    if !f.indexed && f.column.there && word.len == 8 {
+        let n = std.bytes.load_u64_be(word, 0)
+        for doc in 0..std.num.min(limit, s.docs) {
+            if !f.column.has(s.data(), doc) || f.column.value(s.data(), doc) != n { continue }
+            if alive.is_empty() { alive = all_docs(s.docs) }
+            alive[(doc >> 6).to_u64()] &= ~(1u64 << (doc & 63))
+        }
+        return ()
+    }
+    let Some(l) = s.find(field, word) else { return () }
+    let c = l.cursor(s.data(), s.fields[field.to_u64()].places)
+    if c.doc >= limit { return () }
+    if alive.is_empty() { alive = all_docs(s.docs) }
+    while c.doc < limit { alive[(c.doc >> 6).to_u64()] &= ~(1u64 << (c.doc & 63)); let _ = c.next(s.data()) }
+}
+
+pub fn Segment.doc(s: Segment, doc: u32, schema: Vec<Field>, mut page: Page) -> Doc {
+    let (from, _) = s.store.find(s.data(), doc, mut page)
+    take_doc(page.bytes.view_of(), from, schema)
+}
+
+// ---- documents as bits
+
+pub fn words_for(docs: u32) -> u64 { (docs.to_u64() + 63) / 64 }
+
+/// A bit for each document, all set.
+pub fn all_docs(docs: u32) -> Vec<u64> {
+    let b: Vec<u64> = std.Vec.filled(words_for(docs), 0xffffffffffffffffu64)
+    if docs % 64 != 0 { let n = b.len() - 1; b[n] = (1u64 << (docs % 64)) - 1 }
+    b
+}
+
+@inline
+pub fn is_set(b: Vec<u64>, doc: u32) -> bool { (b[(doc >> 6).to_u64()] >> (doc & 63)) & 1 == 1 }
+
+pub fn count_bits(b: Vec<u64>) -> u64 { let n: u64 = 0; for w in b { n += w.popcount() }; n }

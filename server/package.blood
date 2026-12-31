@@ -1,0 +1,16 @@
+/// The one program of the service: its server and its command line.
+Package {
+    name: "indexer"
+    entry: "indexer.main"
+    // One C function, see memory.blood, and services/hero_indexer in the program: gen/carried.c is made by `make gen`.
+    ffi: Ffi { symbols: ["mallopt", "hero_carried_*"], common: Link { c_sources: ["gen/carried.c"], include_dirs: ["gen"] } }
+    deps: [
+        Dep { name: "rpcbin" },
+        Dep { name: "command_line" },
+        Dep { name: "segments", source: .Path { path: "../lib/segments" }, caps: [.Fs] },
+        Dep { name: "fulltext", source: .Path { path: "../lib/fulltext" }, caps: [.Fs] },
+        Dep { name: "indexes", source: .Path { path: "../lib/indexes" }, caps: [.Fs] },
+        Dep { name: "typed", source: .Path { path: "../lib/typed" } },
+        Dep { name: "words", source: .Path { path: "../lib/words" } },
+    ]
+}

@@ -1,0 +1,12 @@
+/// The databases: each is one index with its schema.
+namespace indexer.db
+
+pub layer DbApi.Live: DbApi needs { indexer.engine.Engine } {
+    fn db_list() -> std.Vec<DbInfo> fails { rpcbin.Fault } { [DbInfo { db: l.name.clone(), doc_count: l.docs, size_bytes: l.bytes } for l in indexer.engine.Engine.list()] }
+    fn db_create(req: DbCreateReq) -> DbInfo fails { rpcbin.Fault } { indexer.engine.Engine.create(req.db, req.fields)? }
+    fn db_delete(db: str) -> bool fails { rpcbin.Fault } { indexer.engine.Engine.delete(db)?; true }
+    fn db_close(db: str) -> bool fails { rpcbin.Fault } { indexer.engine.Engine.close(db)? }
+    fn db_info(db: str) -> DbInfo fails { rpcbin.Fault } { indexer.engine.Engine.info(db)? }
+    fn db_schema_get(db: str) -> std.Vec<SchemaField> fails { rpcbin.Fault } { indexer.engine.Engine.schema(db)? }
+    fn db_seed_sample(db: str) -> DbInfo fails { rpcbin.Fault } { indexer.engine.Engine.sample(db)? }
+}

@@ -1,0 +1,10 @@
+/// The measurement behind a choice: the lists of an index in the store `kv` of Blood, beside our segment files. Not in the service.
+Package {
+    name: "on_kv"
+    entry: "on_kv.main"
+    deps: [
+        Dep { name: "kv", source: .Blood, caps: [.Fs] },
+        Dep { name: "segments", source: .Path { path: "../../lib/segments" }, caps: [.Fs] },
+        Dep { name: "fulltext", source: .Path { path: "../../lib/fulltext" }, caps: [.Fs] },
+    ]
+}

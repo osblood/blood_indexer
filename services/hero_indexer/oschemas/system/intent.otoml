@@ -1,0 +1,62 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_indexer"
+domain  = "system"
+summary = "hero_indexer system / server operations"
+source_hash = "sha256:eb59ef972ef7bff0576bb4b187d7f7301f1bfe8027feaa4d679a68cc5659304a"
+
+purposes = [
+  "Check the system health",
+  "Show me the hero_indexer system stats",
+  "Please shut down the hero_indexer system",
+  "Ping the hero_indexer daemon",
+  "How is the system doing?",
+  "Why are the system stats showing zero databases?",
+  "Can you gracefully stop the hero_indexer system?",
+  "The system is unresponsive",
+  "I'm getting no response from the system",
+  "Why is the hero_indexer system not responding?",
+  "I need the system to be healthy",
+  "I want to know the system uptime and database count",
+  "Is the system working?",
+  "I want the hero_indexer system status",
+  "The system status is needed for the audit log",
+  "Retrieve the system uptime and database count",
+  "Verify the hero_indexer system version after update",
+  "System shutdown required for hardware update",
+  "The system should be up by now",
+  "Gather the current system statistics for the monitoring dashboard",
+]
+
+[[method]]
+name    = "ping"
+summary = ""
+purposes = [
+  "Is the hero_indexer system alive?",
+  "What version is the hero_indexer system running?",
+  "Can I get a status check on the indexer system?",
+  "Check if the hero_indexer system is running",
+  "Confirm the hero_indexer system version is 0.2.0",
+]
+
+[[method]]
+name    = "system_stats"
+summary = ""
+purposes = [
+  "Display system stats",
+  "The system stats are not loading",
+  "I need the system uptime and document count",
+  "Get system stats at 5pm for database count",
+]
+
+[[method]]
+name    = "system_shutdown"
+summary = "Admin only"
+purposes = [
+  "A graceful system shutdown is required",
+  "Can I stop the system gracefully?",
+  "The hero_indexer system is ignoring my shutdown command",
+  "I need to stop the system for maintenance",
+  "Schedule a shutdown of the hero_indexer system for midnight",
+]

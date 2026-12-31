@@ -1,0 +1,85 @@
+/// The value of a field from text, the word it is found by, and back to text.
+namespace typed
+
+/// The text is not a value of the field: what the field takes, such as `an i64`.
+pub struct Wrong { pub takes: str }
+
+/// The value that a text is in this field. An empty text is no value, but for a text field: do not ask.
+pub fn value_of(field: segments.Field, text: str) -> segments.Value fails { Wrong } {
+    match field.kind {
+        .Text => .Text { text: text.clone() },
+        .U64 => .U64 { n: u64_of(text) ?? fail Wrong { takes: "a u64" } },
+        .I64 => .I64 { n: i64_of(text) ?? fail Wrong { takes: "an i64" } },
+        .F64 => .F64 { x: f64_of(text) ?? fail Wrong { takes: "an f64" } },
+        .Bool => .Bool { yes: bool_of(text) ?? fail Wrong { takes: "a bool (true or false)" } },
+        .Date => .Date { micros: micros_of(text) ?? fail Wrong { takes: "an RFC 3339 date" } },
+        .Json => read_json(text, field.cutter, field.indexed) ?? fail Wrong { takes: "a JSON object" },
+        .Ip => .Ip { bytes: ip_of(text) ?? fail Wrong { takes: "an IP address" } },
+        .Bytes => fail Wrong { takes: "" },
+    }
+}
+
+priv fn bool_of(s: str) -> Option<bool> { if s == "true" { .Some(true) } else if s == "false" { .Some(false) } else { .None } }
+priv fn micros_of(s: str) -> Option<i64> { match moment_of(s, false) { .Some(m) => .Some(m.seconds * 1_000_000 + (m.nanos / 1000).to_i64()), .None => .None } }
+
+/// An address of version 4 as one of version 6.
+priv fn ip_of(s: str) -> Option<[u8; 16]> {
+    let ip = std.sys.IpAddr.parse(s) catch { _ => return .None }
+    match ip {
+        .V6(a) => .Some(a.octets()),
+        .V4(a) => { let four = a.octets(); .Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, four[0], four[1], four[2], four[3]]) },
+    }
+}
+
+/// The word by which a document with this value is found.
+pub fn word_of(field: segments.Field, text: str) -> Vec<u8> fails { Wrong } {
+    let expected = match field.kind {
+        .Text => return std.bytes.of_str(text),
+        .U64 => "Expected unsigned integer value",
+        .I64 => "Expected integer value",
+        .F64 => "Expected floating point value",
+        .Bool => "Expected boolean value",
+        .Date => "Expected an RFC 3339 date",
+        .Ip => "Expected an IP address",
+        .Json | .Bytes => fail Wrong { takes: "Unsupported field type for term query: ${field.name}" },
+    }
+    let v: segments.Value = value_of(field, text) catch { _ => fail Wrong { takes: expected } }
+    v.word()
+}
+
+/// What a caller gets to see. An address has no text: Rust gives none either.
+pub fn text_of(v: segments.Value) -> str {
+    match v {
+        .Text { text } | .Json { text, .. } => text.clone(),
+        .U64 { n } => "$n",
+        .I64 { n } => "$n",
+        .F64 { x } => f64_text(x) ?? "",
+        .Bool { yes } => if yes { "true" } else { "false" },
+        .Date { micros } => { let s = floor_div(micros, 1_000_000); moment_text(Moment { seconds: s, nanos: (micros - s * 1_000_000).to_u32() * 1000 }) },
+        .Ip { .. } => "",
+    }
+}
+
+/// As Rust shows a text in a message: in quotes, and what does not print as a code.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != 127 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            0 => out.push("\\0"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            _ => out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), if c < 16 { 1 } else { 2 })}}"),
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}

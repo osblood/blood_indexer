@@ -1,0 +1,45 @@
+O:
+# What people say when they need this domain, in their own words. Only for finding
+# the domain; what it does is in intent.otoml. Written by AI from intent.otoml.
+format      = "hero.sentences/1"
+module      = "hero_indexer"
+domain      = "db"
+source_hash = "sha256:ed0899c83449bc75419d562572e2665995d20bfa7416e83379e878622c9be7f8"
+
+sentences = [
+  "What do I actually owe you this month?",
+  "Need the invoice from last spring",
+  "Did we already pay the supplier?",
+  "Which shift did Tom work on Friday?",
+  "How many loaves did we sell yesterday?",
+  "Remind me what the nurse said about the dosage",
+  "Can you find the notes from our parent meeting?",
+  "Who asked about the food bank donations last week?",
+  "What was that recipe I saved for the ginger cake?",
+  "Can you tell me when the school trip is?",
+  "Where did I put the lease agreement?",
+  "The server room is getting hot again",
+  "Can you look up what the builder quoted for the roof?",
+  "Which customers have asked about delivery to Harlow?",
+  "Our volunteer roster needs updating for the weekend",
+  "My grandmother's birthday is in March",
+  "What's still outstanding from the bakery order?",
+  "who owes us money from the spring fair",
+  "the database on the server keeps growing and nothing is cleared",
+  "I want to rebuild the search index from scratch",
+  "What databases do we have?",
+  "Can you set up a new one for the client files?",
+  "Make a fresh store for the 2024 invoices",
+  "Remove the old orders store, we don't need it anymore",
+  "Delete the archive index",
+  "Save everything and free up the memory",
+  "Close the customer list properly before the backup",
+  "How big is the supplier database?",
+  "Tell me how the contacts store is laid out",
+  "What columns does the sales table have?",
+  "Fill the test store with some sample data",
+  "Load example records so I can try the reports",
+  "Which of our customers owe me money?",
+  "Show me everything we sold last month",
+  "Got an invoice from Jansen that never got booked",
+]

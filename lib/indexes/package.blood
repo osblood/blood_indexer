@@ -1,0 +1,8 @@
+/// Many full-text indexes in one folder, by name: opened when they are asked for, and closed when others need the room.
+Package {
+    name: "indexes"
+    deps: [
+        Dep { name: "segments", source: .Path { path: "../segments" }, caps: [.Fs] },
+        Dep { name: "fulltext", source: .Path { path: "../fulltext" }, caps: [.Fs] },
+    ]
+}

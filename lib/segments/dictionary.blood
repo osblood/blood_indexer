@@ -1,0 +1,153 @@
+/// The words of one field in order, each with where its list stands.
+///
+/// ```text
+/// block   base u64, and then 32 words: shared, rest, the bytes of the rest, df, size of the list, size of the places
+/// ..
+/// where each block starts, u32
+/// ```
+///
+/// `shared`: the bytes a word has in common with the one before it in the block. All numbers but `base` take as many
+/// bytes as they need. The lists of a block stand one after the other from `base` on, counted from where the lists of the
+/// field begin; the places of a word follow its list.
+namespace segments
+
+priv const WORDS_IN_BLOCK: u64 = 32
+
+@derive(Copy)
+pub struct Dictionary { priv at: u64 = 0, pub blocks: u64 = 0, priv words: u64 = 0, priv size: u64 = 0, priv lists: u64 = 0 }
+
+pub struct DictionaryOut { priv body: Vec<u8>, priv starts: Vec<u32>, priv last: Vec<u8>, priv words: u64 }
+
+pub fn DictionaryOut.new() -> DictionaryOut { DictionaryOut { body: [], starts: [], last: [], words: 0 } }
+
+/// The next word. `at` is where its list was written.
+pub fn DictionaryOut.add(mut o: DictionaryOut, word: [u8], l: List) {
+    let shared: u64 = 0
+    if o.words % WORDS_IN_BLOCK == 0 {
+        o.starts.push(o.body.len().to_u32())
+        o.body.push_u64_le(l.at)
+    } else { shared = std.bytes.common_prefix_len(o.last.view_of(), word) }
+    put_var(mut o.body, shared)
+    put_var(mut o.body, word.len - shared)
+    o.body.push_bytes(word[shared..])
+    put_var(mut o.body, l.df.to_u64())
+    put_var(mut o.body, l.size)
+    put_var(mut o.body, l.places)
+    o.last.truncate(shared)
+    o.last.push_bytes(word[shared..])
+    o.words += 1
+}
+
+/// All of it; where it stands in the file, `at` and `lists`, is still to be set.
+pub fn DictionaryOut.finish(move o: DictionaryOut) -> (Vec<u8>, Dictionary) {
+    let DictionaryOut { body, starts, words, .. } = move o
+    let size = body.len()
+    for s in starts { body.push_u32_le(s) }
+    (move body, Dictionary { blocks: starts.len(), words, size })
+}
+
+@inline
+pub fn Dictionary.block(x: Dictionary, d: [u8], n: u64) -> u64 { x.at + std.bytes.load_u32_le(d, x.at + x.size + n * 4).to_u64() }
+
+/// Goes through the words in order.
+pub struct Words {
+    priv of: Dictionary
+    priv block: u64
+    /// Where the next word is, and how many are left in the block.
+    priv at: u64
+    priv left: u64
+    priv lists: u64
+    pub word: Vec<u8>
+    /// The bytes that this word has in common with the one before it.
+    pub shared: u64
+    pub list: List
+}
+
+pub fn Dictionary.words(x: Dictionary) -> Words { Words { of: x, block: 0, at: 0, left: 0, lists: 0, word: [], shared: 0, list: List { df: 0, at: 0, size: 0, places: 0 } } }
+
+pub fn Words.enter(mut w: Words, d: [u8], block: u64) {
+    w.at = w.of.block(d, block)
+    w.lists = w.of.lists + std.bytes.load_u64_le(d, w.at)
+    w.at += 8
+    w.block = block + 1
+    let left = w.of.words - block * WORDS_IN_BLOCK
+    w.left = if left < WORDS_IN_BLOCK { left } else { WORDS_IN_BLOCK }
+}
+
+/// The next word is in `word`. False: that was all.
+pub fn Words.next(mut w: Words, d: [u8]) -> bool {
+    if w.left == 0 {
+        if w.block >= w.of.blocks { return false }
+        w.enter(d, w.block)
+        w.read(d)
+        // The first word of a block is whole.
+        return true
+    }
+    w.read(d)
+    true
+}
+
+@inline
+pub fn Words.read(mut w: Words, d: [u8]) {
+    let shared = take_var(d, mut w.at)
+    let rest = take_var(d, mut w.at)
+    w.word.truncate(shared)
+    w.word.push_bytes(d[w.at..w.at + rest])
+    w.at += rest
+    w.shared = shared
+    let df = take_var(d, mut w.at).to_u32()
+    let size = take_var(d, mut w.at)
+    let places = take_var(d, mut w.at)
+    w.list = List { df, at: w.lists, size, places }
+    w.lists += size + places
+    w.left -= 1
+}
+
+/// Goes to the first word that is not before `word`. False: there is none.
+pub fn Words.seek(mut w: Words, d: [u8], word: [u8]) -> bool {
+    if w.of.blocks == 0 { return false }
+    // The last block that starts not after it.
+    let (low, high): (u64, u64) = (0, w.of.blocks)
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if std.bytes.cmp(first_word(d, w.of.block(d, mid)), word) is .Greater { high = mid } else { low = mid }
+    }
+    w.enter(d, low)
+    while w.next(d) { if !(std.bytes.cmp(w.word.view_of(), word) is .Less) { return true } }
+    false
+}
+
+priv fn first_word(d: [u8], block: u64) -> [u8] from { d } {
+    let at = block + 8
+    let _ = take_var(d, mut at)
+    let n = take_var(d, mut at)
+    d[at..at + n]
+}
+
+pub fn Dictionary.find(x: Dictionary, d: [u8], word: [u8]) -> Option<List> {
+    let w = x.words()
+    if w.seek(d, word) && std.bytes.eq(w.word.view_of(), word) { .Some(w.list) } else { .None }
+}
+
+test "a dictionary finds each word, and what follows a word that is not there" {
+    let all: Vec<Vec<u8>> = [std.bytes.of_str("w${1000 + i * 3}") for i in 0..500]
+    let o = DictionaryOut.new()
+    let at: u64 = 10
+    for i in 0..all.len() { o.add(all[i].view_of(), List { df: i.to_u32() + 1, at, size: i % 7, places: i % 5 }); at += i % 7 + i % 5 }
+    let (d, x) = DictionaryOut.finish(move o)
+    at = 10
+    for i in 0..all.len() {
+        let Some(l) = x.find(d.view_of(), all[i].view_of()) else { assert false; return () }
+        assert l.df.to_u64() == i + 1 && l.at == at && l.size == i % 7 && l.places == i % 5
+        at += i % 7 + i % 5
+    }
+    assert x.find(d.view_of(), std.bytes.of_str("w1001").view_of()) is .None
+    let w = x.words()
+    assert w.seek(d.view_of(), std.bytes.of_str("w1001").view_of()) && w.word == std.bytes.of_str("w1003")
+    assert w.seek(d.view_of(), std.bytes.of_str("a").view_of()) && w.word == std.bytes.of_str("w1000")
+    assert !w.seek(d.view_of(), std.bytes.of_str("x").view_of())
+    let n: u64 = 0
+    let y = x.words()
+    while y.next(d.view_of()) { n += 1 }
+    assert n == 500
+}

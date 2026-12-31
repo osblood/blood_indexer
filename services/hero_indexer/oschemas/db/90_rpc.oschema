@@ -1,0 +1,35 @@
+# hero_indexer.db — database & schema RPCs (/api/db/rpc on rpc.sock)
+
+service IndexerDbService {
+  version:     "0.2.0"
+  description: "hero_indexer database management"
+
+  # ── Databases ───────────────────────────────────────────────────────────────
+  # every database; unreadable indexes report 0s
+  db_list()                   -> [DbInfo]
+
+  # atomic; a refused schema makes nothing
+  db_create(req: DbCreateReq) -> DbInfo
+  error: InvalidParams | AlreadyExists
+
+  # removes the index
+  db_delete(db: str)          -> bool
+  error: NotFound | InvalidParams
+
+  # commits buffered writes, frees RAM; false=was closed
+  db_close(db: str)           -> bool
+  error: NotFound | InvalidParams
+
+  db_info(db: str)            -> DbInfo
+  error: NotFound | InvalidParams
+
+  # ── Schema ──────────────────────────────────────────────────────────────────
+  # declaration order
+  db_schema_get(db: str)      -> [SchemaField]
+  error: NotFound | InvalidParams
+
+  # ── Sample data ─────────────────────────────────────────────────────────────
+  # idempotent; id/title/body schema + sample docs
+  db_seed_sample(db: str)     -> DbInfo
+  error: InvalidParams
+}

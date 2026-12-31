@@ -1,0 +1,493 @@
+/// An index on disk: add documents, commit, search.
+///
+/// Documents that are added are in memory, or in segments that do not count yet, until [[Index.commit]]; then all of them are
+/// on the disk and are found. Who searches sees the index of one commit, from the first to the last thing it looks at, and
+/// waits for nobody: a commit and a merge make new files, and put a new view in place of the old one.
+///
+/// ```text
+/// <dir>/index.json      the fields, and which segments count
+/// <dir>/<n>.seg         a segment (library `segments`)
+/// <dir>/<n>.<m>.del     which of its documents are still there
+/// <dir>/lock            held while the index is open
+/// ```
+namespace fulltext
+
+pub struct Settings {
+    /// Documents are written to a segment when they take this much memory.
+    pub memory: u64 = 50_000_000
+    /// A segment this young is not merged: more like it are to come.
+    pub settle_ms: u64 = 30_000
+}
+
+/// A segment in a view: the same file is shared by all views that have it.
+priv struct Part { priv segment: std.sync.Shared<segments.SegmentFile>, priv id: u64, priv docs: u32, priv alive: Vec<u64>, priv gone: u32, priv bits: u64, priv born: u64 }
+
+/// The index as it was after one commit.
+pub struct View { priv parts: Vec<Part> }
+
+/// A word whose documents go. `segments`: how many of the waiting segments there were then; later ones keep theirs.
+priv struct Going { priv field: u32, priv word: Vec<u8>, priv segments: u64 }
+
+/// A segment that is on the disk and does not count yet.
+priv struct Waiting { priv id: u64, priv docs: u32, priv alive: Vec<u64> }
+
+priv struct Writer {
+    priv builder: segments.Builder
+    priv waiting: Vec<Waiting>
+    priv going: Vec<Going>
+    priv stamp: u64
+    priv next: u64
+    priv changed: bool
+}
+
+pub struct Index {
+    priv dir: str
+    priv schema: Vec<segments.Field>
+    priv settings: Settings
+    priv lock: std.os.Fd
+    priv writer: std.sync.Mutex<Writer>
+    /// One view, the newest.
+    priv view: std.sync.Mutex<Vec<std.sync.Shared<View>>>
+    /// Told to a merge that runs: it stops.
+    priv ending: std.sync.Atomic<bool>
+    /// Held by who merges: one at a time.
+    priv merging: std.sync.Mutex<u64>
+}
+
+/// The order of the documents that are found; `field` is a column.
+pub struct Sort { pub field: u32, pub down: bool }
+
+/// What an index holds, without opening it.
+pub struct Info { pub docs: u64, pub bytes: u64 }
+
+// ---- open and close
+
+pub fn Index.is_there(dir: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$dir/$MANIFEST") ?? false }
+
+/// Makes an index in a folder; what was there of one that has no manifest goes.
+pub fn Index.create(dir: str, schema: Vec<segments.Field>, settings: Settings) -> Index needs { std.sys.Fs } fails { segments.Broken } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail segments.trouble(e, dir) }
+    let m = Manifest { format: FORMAT, stamp: 0, next: 1, fields: [row_of(f) for f in schema], segments: [] }
+    write_manifest(dir, m)?
+    Index.open(dir, settings)?
+}
+
+pub fn Index.open(dir: str, settings: Settings) -> Index needs { std.sys.Fs } fails { segments.Broken } {
+    let path = "$dir/lock"
+    let lock = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail segments.trouble(e, path) }
+    let got = try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail segments.Broken { text: "$dir is in use by another program" } }
+        open_view(dir)?
+    }
+    match move got {
+        .Ok((view, m, schema)) => Index {
+            dir: dir.clone(), schema: schema.clone(), settings: settings.clone(), lock: move lock,
+            writer: std.sync.Mutex.new(Writer { builder: segments.Builder.new(schema), waiting: [], going: [], stamp: m.stamp, next: m.next, changed: false }),
+            view: std.sync.Mutex.new(one(std.sync.Shared.new(move view))), merging: std.sync.Mutex.new(0u64), ending: std.sync.Atomic.new(false),
+        },
+        .Err(e) => { std.sys.Fs.close(move lock) catch { _ => () }; fail e },
+    }
+}
+
+priv fn one(move v: std.sync.Shared<View>) -> Vec<std.sync.Shared<View>> { let all: Vec<std.sync.Shared<View>> = std.Vec.new_linear(); all.push_linear(move v); all }
+
+priv fn open_view(dir: str) -> (View, Manifest, Vec<segments.Field>) needs { std.sys.Fs } fails { segments.Broken } {
+    let m = read_manifest(dir)?
+    let schema: Vec<segments.Field> = []
+    for r in m.fields { schema.push(field_of_row(r) ?? fail segments.Broken { text: "$dir: field ${r.name} is of a kind this program does not know" }) }
+    tidy(dir, m)
+    let parts: Vec<Part> = std.Vec.new_linear()
+    for r in m.segments {
+        let part = open_part(dir, r, schema, 0) catch { e => { parts.drain_with({ move p: Part => drop_part(move p) }); fail e } }
+        parts.push_linear(move part)
+    }
+    (View { parts: move parts }, move m, move schema)
+}
+
+priv fn open_part(dir: str, r: SegmentRow, schema: Vec<segments.Field>, born: u64) -> Part needs { std.sys.Fs } fails { segments.Broken } {
+    let alive = read_bits(dir, r)?
+    Part { segment: std.sync.Shared.new(segments.SegmentFile.open(dir, r.id, schema)?), id: r.id, docs: r.docs, alive: move alive, gone: r.gone, bits: r.bits, born }
+}
+
+priv fn drop_file(move s: std.sync.Shared<segments.SegmentFile>) needs { std.sys.Fs } { std.sync.Shared.release_with(move s, { move f: segments.SegmentFile => segments.SegmentFile.close(move f) }) }
+priv fn drop_part(move p: Part) needs { std.sys.Fs } { let Part { segment, .. } = move p; drop_file(move segment) }
+priv fn drop_view(move v: View) needs { std.sys.Fs } { let View { parts } = move v; parts.drain_with({ move p: Part => drop_part(move p) }) }
+priv fn give_back(move v: std.sync.Shared<View>) needs { std.sys.Fs } { std.sync.Shared.release_with(move v, { move v: View => drop_view(move v) }) }
+
+/// Closes it. What was not committed is gone.
+pub fn Index.close(move x: Index) needs { std.sys.Fs } {
+    let Index { lock, writer, view, merging, .. } = move x
+    let _ = std.sync.Mutex.into_inner(move writer)
+    let _ = std.sync.Mutex.into_inner(move merging)
+    std.sync.Mutex.into_inner(move view).drain_with({ move v: std.sync.Shared<View> => give_back(move v) })
+    std.sys.Fs.close(move lock) catch { _ => () }
+}
+
+/// A merge that runs ends soon after this, and none begins any more: say it before the close.
+pub fn Index.end_merges(x: Index) { x.ending.store(true, .Release) }
+
+pub fn Index.schema(x: Index) -> [segments.Field] from { x } { x.schema.view_of() }
+
+/// What an index holds that is not open here.
+pub fn Index.look(dir: str) -> Info needs { std.sys.Fs } fails { segments.Broken } {
+    let (docs, m): (u64, Manifest) = (0, read_manifest(dir)?)
+    for s in m.segments { docs += (s.docs - s.gone).to_u64() }
+    Info { docs, bytes: folder_size(dir) }
+}
+
+pub fn Index.info(x: Index) -> Info needs { std.sys.Fs } { Info { docs: x.docs(), bytes: folder_size(x.dir) } }
+
+priv fn folder_size(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) catch { _ => return 0 } { n += (std.sys.Fs.stat("$dir/${e.name}") catch { _ => continue }).len }
+    n
+}
+
+// ---- writing
+
+/// Takes documents in, all of them behind each other. Their values fit the schema. Gives the number of the last change.
+pub fn Index.add(x: Index, docs: Vec<segments.Doc>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    x.writer.with { mut w => add_docs(x, mut w, docs)?; w.stamp }
+}
+
+priv fn add_docs(x: Index, mut w: Writer, docs: Vec<segments.Doc>) needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    for doc in docs {
+        w.builder.add(x.schema, doc)
+        w.changed = true
+        w.stamp += 1
+        if w.builder.size() >= x.settings.memory { set_aside(x, mut w)? }
+    }
+}
+
+/// The documents with this word go, those that were added before this.
+pub fn Index.remove(x: Index, field: u32, word: Vec<u8>) -> u64 { x.writer.with { mut w => note_going(mut w, field, word); w.stamp } }
+
+/// Puts a document in the place of those with this word. No commit comes between the two.
+pub fn Index.replace(x: Index, field: u32, word: Vec<u8>, doc: segments.Doc) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    x.writer.with { mut w => note_going(mut w, field, word); add_docs(x, mut w, [doc.clone()])?; w.stamp }
+}
+
+priv fn note_going(mut w: Writer, field: u32, word: Vec<u8>) {
+    w.builder.remove(field, word.view_of())
+    w.going.push(Going { field, word: word.clone(), segments: w.waiting.len() })
+    w.changed = true
+    w.stamp += 1
+}
+
+/// Writes what is in memory to a segment that waits for the commit.
+priv fn set_aside(x: Index, mut w: Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    if w.builder.docs == 0 { return () }
+    let id = w.next
+    w.builder.write(x.schema, x.dir, id)?
+    w.next += 1
+    let alive: Vec<u64> = []
+    if !w.builder.removals.is_empty() {
+        let s = segments.Segment.open(x.dir, id, x.schema)?
+        for r in w.builder.removals { s.clear(r.field, r.word.view_of(), r.limit, mut alive) }
+        segments.Segment.close(move s)
+    }
+    w.waiting.push(Waiting { id, docs: w.builder.docs, alive: move alive })
+    w.builder = segments.Builder.new(x.schema)
+}
+
+/// Is there anything that is not committed.
+pub fn Index.is_changed(x: Index) -> bool { x.writer.with { mut w => w.changed } }
+
+/// Everything that was added and removed is on the disk after this, and is found. Gives the number of the last change; 0 when
+/// there was nothing. When it fails nothing has changed, and nothing is lost: it can be tried again.
+pub fn Index.commit(x: Index, now: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { segments.Broken } {
+    x.writer.with { mut w =>
+        if !w.changed { return 0 }
+        set_aside(x, mut w)?
+        commit_waiting(x, mut w, now)?
+        w.waiting.clear()
+        w.going.clear()
+        w.changed = false
+        w.stamp
+    }
+}
+
+/// A part of the view that is to come: one of the view of now, or a new segment.
+priv struct Draft { priv old: Option<u64>, priv id: u64, priv docs: u32, priv alive: Vec<u64>, priv bits: u64, priv born: u64, priv was: u64 }
+
+priv fn commit_waiting(x: Index, mut w: Writer, now: u64) needs { std.sys.Fs } fails { segments.Broken } {
+    let drafts: Vec<Draft> = x.look_at { v =>
+        [Draft { old: .Some(i), id: v.parts.view_linear()[i].id, docs: v.parts.view_linear()[i].docs, alive: v.parts.view_linear()[i].alive.clone(), bits: v.parts.view_linear()[i].bits,
+            born: v.parts.view_linear()[i].born, was: v.parts.view_linear()[i].bits } for i in 0..v.parts.view_linear().len]
+    }
+    if !w.going.is_empty() {
+        x.read { _, open =>
+            for d in mut drafts {
+                let before = d.alive.clone()
+                for g in w.going { open[d.old ?? 0].clear(g.field, g.word.view_of(), segments.NO_DOC, mut d.alive) }
+                if d.alive != before { d.bits = NEW_BITS }
+            }
+        }?
+    }
+    let fresh: Vec<std.sync.Shared<segments.SegmentFile>> = std.Vec.new_linear()
+    let done = try {
+        for i in 0..w.waiting.len() {
+            let t = w.waiting[i]
+            let file = segments.SegmentFile.open(x.dir, t.id, x.schema)?
+            let alive = t.alive.clone()
+            file.look { s => for g in w.going { if g.segments > i { s.clear(g.field, g.word.view_of(), segments.NO_DOC, mut alive) } } } catch { e => { segments.SegmentFile.close(move file); fail e } }
+            fresh.push_linear(std.sync.Shared.new(move file))
+            drafts.push(Draft { old: .None, id: t.id, docs: t.docs, bits: if alive.is_empty() { 0 } else { NEW_BITS }, alive: move alive, born: now, was: 0 })
+        }
+        put_view(x, mut w, drafts, fresh.view_linear())?
+    }
+    fresh.drain_with({ move s: std.sync.Shared<segments.SegmentFile> => drop_file(move s) })
+    done?
+}
+
+/// Bits that have no file yet.
+priv const NEW_BITS: u64 = 0xffffffffffffffff
+
+/// Writes the manifest for these parts and puts them in place of the view of now. `fresh`: the segments of the drafts that are
+/// not in it, in order. Then the files that nobody needs any more go.
+priv fn put_view(x: Index, mut w: Writer, drafts: Vec<Draft>, fresh: [std.sync.Shared<segments.SegmentFile>]) needs { std.sys.Fs } fails { segments.Broken } {
+    let rows: Vec<SegmentRow> = []
+    let keep: Vec<(u64, u64)> = []
+    for i in 0..drafts.len() {
+        let d = drafts[i]
+        let left = if d.alive.is_empty() { d.docs.to_u64() } else { segments.count_bits(d.alive) }
+        // One that has nothing left does not come along.
+        if left == 0 { continue }
+        let bits = d.bits
+        if bits == NEW_BITS { bits = w.next; w.next += 1; write_bits(x.dir, d.id, bits, d.alive)? }
+        rows.push(SegmentRow { id: d.id, docs: d.docs, gone: d.docs - left.to_u32(), bits })
+        keep.push((i, bits))
+    }
+    write_manifest(x.dir, Manifest { format: FORMAT, stamp: w.stamp, next: w.next, fields: [row_of(f) for f in x.schema], segments: rows.clone() })?
+    let old = x.view.with { mut held =>
+        let next = std.sync.Shared.with(held.view_linear()[0], { v: View =>
+            let parts: Vec<Part> = std.Vec.new_linear()
+            let (n, k): (u64, u64) = (0, 0)
+            for i in 0..drafts.len() {
+                let d = drafts[i]
+                let at = n
+                if d.old is .None { n += 1 }
+                if k >= keep.len() || keep[k].0 != i { continue }
+                let segment = match d.old { .Some(o) => std.sync.Shared.share(v.parts.view_linear()[o].segment), .None => std.sync.Shared.share(fresh[at]) }
+                parts.push_linear(Part { segment: move segment, id: d.id, docs: d.docs, alive: d.alive.clone(), gone: rows[k].gone, bits: rows[k].bits, born: d.born })
+                k += 1
+            }
+            View { parts: move parts }
+        })
+        let all = one(std.sync.Shared.new(move next))
+        std.mem.swap(mut all, mut held)
+        move all
+    }
+    let files: Vec<str> = []
+    let named: Set<u64> = [r.id for r in rows]
+    old.drain_with({ move v: std.sync.Shared<View> =>
+        std.sync.Shared.with(v, { v: View => for p in v.parts.view_linear() {
+            if !named.contains(p.id) { files.push("${p.id}.seg") }
+            if p.bits != 0 && !rows.any({ r => r.id == p.id && r.bits == p.bits }) { files.push(bits_name(p.id, p.bits)) }
+        } })
+        give_back(move v)
+    })
+    for f in files { std.sys.Fs.remove("${x.dir}/$f") catch { _ => () } }
+}
+
+// ---- merging
+
+/// Of segments of about the same size this many are merged into one.
+priv const TOGETHER: u64 = 8
+/// Under this a segment is small, whatever its size.
+priv const SMALL: u64 = 10_000
+/// A segment with more is left alone.
+priv const LARGE: u64 = 10_000_000
+
+/// What size a segment is of: each is about 1.7 times the one before it. The numbers are those of Tantivy.
+priv fn size_class(docs: u64) -> u64 { if docs < SMALL { 0 } else { 1 + (std.f64.log2(docs.to_f64() / SMALL.to_f64()) / 0.75).to_u64() } }
+
+/// Which parts to merge: neighbours, so that documents keep the order in which they were added. `parts`: documents left,
+/// documents in all, and whether it may be taken.
+priv fn choose(parts: Vec<(u64, u64, bool)>) -> (u64, u64) {
+    let classes: Vec<u64> = [size_class(n) for (n, _, _) in parts]
+    let steps = classes.clone()
+    steps.sort()
+    for step in steps {
+        let i: u64 = 0
+        while i < parts.len() {
+            let from = i
+            while i < parts.len() && parts[i].2 && classes[i] <= step { i += 1 }
+            if i - from >= TOGETHER { return (from, i) }
+            if i == from { i += 1 }
+        }
+    }
+    // One with more documents gone than left.
+    for i in 0..parts.len() { if parts[i].2 && parts[i].0 * 2 < parts[i].1 { return (i, i + 1) } }
+    (0, 0)
+}
+
+/// Merges once, if there is something to merge; false: there is not. Searches and writes go on beside it.
+pub fn Index.merge(x: Index, now: u64) -> bool needs { std.sys.Fs } fails { segments.Broken } {
+    x.merging.with { mut done =>
+        if x.ending.load(.Acquire) { return false }
+        let (ids, before): (Vec<u64>, Vec<Vec<u64>>) = ([], [])
+        x.look_at { v =>
+            let parts = v.parts.view_linear()
+            let (from, to) = choose([((p.docs - p.gone).to_u64(), p.docs.to_u64(), p.born + x.settings.settle_ms <= now && p.docs.to_u64() <= LARGE) for p in parts])
+            for i in from..to { ids.push(parts[i].id); before.push(parts[i].alive.clone()) }
+        }
+        if ids.is_empty() { return false }
+        let id = x.writer.with { mut w => w.next += 1; w.next - 1 }
+        let docs = segments.merge(x.dir, ids.view_of(), before.view_of(), x.schema, id, { => !x.ending.load(.Acquire) }) catch { e => { if x.ending.load(.Acquire) { return false }; fail e } }
+        x.writer.with { mut w => put_merged(x, mut w, ids, before, id, docs)? }
+        done += 1
+        true
+    }
+}
+
+priv fn put_merged(x: Index, mut w: Writer, ids: Vec<u64>, before: Vec<Vec<u64>>, id: u64, docs: u32) needs { std.sys.Fs } fails { segments.Broken } {
+    // What went while the merge ran has to go from the new one too.
+    let (alive, at): (Vec<u64>, u64) = (segments.all_docs(docs), 0)
+    let drafts: Vec<Draft> = []
+    x.look_at { v =>
+        let parts = v.parts.view_linear()
+        for i in 0..parts.len {
+            let p = parts[i]
+            let Some(k) = ids.find_index({ y => y == p.id }) else {
+                drafts.push(Draft { old: .Some(i), id: p.id, docs: p.docs, alive: p.alive.clone(), bits: p.bits, born: p.born, was: p.bits })
+                continue
+            }
+            for doc in 0..p.docs {
+                if !before[k].is_empty() && !segments.is_set(before[k], doc) { continue }
+                if !p.alive.is_empty() && !segments.is_set(p.alive, doc) { alive[at >> 6] &= ~(1u64 << (at & 63)) }
+                at += 1
+            }
+            if k == 0 { drafts.push(Draft { old: .None, id, docs, alive: [], bits: 0, born: 0, was: 0 }) }
+        }
+    }
+    // A segment of which nothing was left is not in the view any more, and the count would not fit.
+    let whole = at == docs.to_u64() && segments.count_bits(alive) == at
+    for d in mut drafts { if d.id == id && !whole { d.alive = alive.clone(); d.bits = NEW_BITS } }
+    let file = segments.SegmentFile.open(x.dir, id, x.schema)?
+    let fresh = std.Vec.new_linear<std.sync.Shared<segments.SegmentFile>>()
+    fresh.push_linear(std.sync.Shared.new(move file))
+    let done = try { put_view(x, mut w, drafts, fresh.view_linear())? }
+    fresh.drain_with({ move s: std.sync.Shared<segments.SegmentFile> => drop_file(move s) })
+    done?
+}
+
+// ---- searching
+
+/// The view of now, for as long as `f` works with it.
+priv fn Index.look_at<R>(x: Index, f: View -> R) -> R needs { std.sys.Fs } {
+    let v = x.view.with { mut held => std.sync.Shared.share(held.view_linear()[0]) }
+    let r = std.sync.Shared.with(v, { v: View => f(v) })
+    give_back(move v)
+    r
+}
+
+/// The same, with the segments of the view to read in.
+priv fn Index.read<R>(x: Index, f: (View, [segments.Segment]) -> R) -> R needs { std.sys.Fs } fails { segments.Broken } {
+    let r: Result<R, segments.Broken> = x.look_at { v => try {
+        let open: Vec<segments.Segment> = std.Vec.new_linear()
+        let parts = v.parts.view_linear()
+        let fault: Option<segments.Broken> = .None
+        for p in parts {
+            let s: Result<segments.Segment, segments.Broken> = std.sync.Shared.with(p.segment, { file => try file.take() })
+            match move s { .Ok(s) => open.push_linear(move s), .Err(e) => { fault = .Some(e); break } }
+        }
+        let r: Option<R> = if fault is .None { .Some(f(v, open.view_linear())) } else { .None }
+        while open.view_linear().len > 0 { let i = open.view_linear().len - 1; std.sync.Shared.with(parts[i].segment, { file => file.put_back(mut open) }) }
+        open.drain_with({ move s: segments.Segment => segments.Segment.close(move s) })
+        r ?? fail fault ?? segments.Broken { text: "" }
+    } }
+    r?
+}
+
+pub fn Index.docs(x: Index) -> u64 needs { std.sys.Fs } { x.look_at { v => docs_in(v) } }
+
+priv fn docs_in(v: View) -> u64 { let n: u64 = 0; for p in v.parts.view_linear() { n += (p.docs - p.gone).to_u64() }; n }
+
+priv fn plan_for(x: Index, open: [segments.Segment], q: Query, mut norms: Norms) -> Plan fails { Refused } {
+    let t = Totals { docs: 0, tokens: std.Vec.filled(x.schema.len(), 0u64) }
+    for s in open {
+        t.docs += s.docs.to_u64()
+        for i in 0..t.tokens.len() { t.tokens[i] += s.fields[i].tokens }
+    }
+    plan(q, 1.0, x.schema, t, mut norms, { field, word =>
+        let n: u64 = 0
+        for s in open { if s.find(field, word) is .Some(l) { n += l.df.to_u64() } }
+        n
+    })?
+}
+
+/// How many documents fit.
+pub fn Index.count(x: Index, q: Query) -> u64 needs { std.sys.Fs } fails { Refused, segments.Broken } {
+    let r: Result<u64, Refused> = x.read { v, open => try {
+        let norms = Norms { of: std.Vec.filled(x.schema.len(), []) }
+        let p = plan_for(x, open, q, mut norms)?
+        count_in(v, open, p, norms)
+    } }?
+    r?
+}
+
+priv fn count_in(v: View, open: [segments.Segment], p: Plan, norms: Norms) -> u64 {
+    let n: u64 = 0
+    for i in 0..open.len {
+        let node = node_of(p, open[i], norms)
+        start(mut node, open[i].data())
+        n += count(mut node, open[i].data(), v.parts.view_linear()[i].alive)
+    }
+    n
+}
+
+/// What a search gives: how many documents fit in all, and those of the page with their scores.
+pub struct Found { pub total: u64, pub hits: Vec<(f32, segments.Doc)> }
+
+/// The documents number `skip` up to `skip + most` of those that fit: the best first, and of the same score the one that was
+/// added first; or in the order of a field, those without a value last, and the score is 0.
+pub fn Index.search(x: Index, q: Query, skip: u64, most: u64, sort: Option<Sort>) -> Found needs { std.sys.Fs } fails { Refused, segments.Broken } {
+    let r: Result<Found, Refused> = x.read { v, open => try {
+        let norms = Norms { of: std.Vec.filled(x.schema.len(), []) }
+        let p = plan_for(x, open, q, mut norms)?
+        let all = docs_in(v)
+        // No more than there are, or a page for all would take the memory for its size.
+        let end = if skip >= all { 0 } else { std.num.min(skip + most, all) }
+        let hits: Vec<Hit> = if end == 0 { [] } else { match sort { .Some(o) => sorted_hits(v, open, p, norms, o, end), .None => best_hits(v, open, p, norms, end) } }
+        // A page that is not full has all there is.
+        let total = if hits.len() < end { hits.len() } else { count_in(v, open, p, norms) }
+        let page: Vec<Hit> = [hits[i] for i in skip..hits.len()]
+        Found { total, hits: read_docs(open, x.schema, page) }
+    } }?
+    r?
+}
+
+priv fn best_hits(v: View, open: [segments.Segment], p: Plan, norms: Norms, end: u64) -> Vec<Hit> {
+    let b = new_best(end)
+    for i in 0..open.len {
+        let (node, d) = (node_of(p, open[i], norms), open[i].data())
+        start(mut node, d)
+        collect(mut node, d, norms, v.parts.view_linear()[i].alive, i.to_u32(), mut b)
+    }
+    sorted_best(move b)
+}
+
+priv fn sorted_hits(v: View, open: [segments.Segment], p: Plan, norms: Norms, o: Sort, end: u64) -> Vec<Hit> {
+    let first: Vec<Placed> = []
+    for i in 0..open.len {
+        let (node, d) = (node_of(p, open[i], norms), open[i].data())
+        start(mut node, d)
+        collect_sorted(mut node, d, open[i].fields[o.field.to_u64()].column, o.down, v.parts.view_linear()[i].alive, i.to_u32(), end, mut first)
+    }
+    first.sort_by({ a, b => if comes_after(b, a) { .Less } else if comes_after(a, b) { .Greater } else { .Equal } })
+    [Hit { score: 0.0, segment: f.segment, doc: f.doc } for f in first]
+}
+
+priv fn read_docs(open: [segments.Segment], schema: Vec<segments.Field>, hits: Vec<Hit>) -> Vec<(f32, segments.Doc)> {
+    // Those that lie together are read together.
+    let order: Vec<(u32, u32, u64)> = [(hits[i].segment, hits[i].doc, i) for i in 0..hits.len()]
+    order.sort()
+    let docs: Vec<(f32, segments.Doc)> = [(h.score, segments.Doc {}) for h in hits]
+    let (page, of): (segments.Page, u32) = (segments.Page.new(), 0)
+    for (segment, doc, i) in order {
+        if segment != of { page = segments.Page.new(); of = segment }
+        docs[i] = (hits[i].score, open[segment.to_u64()].doc(doc, schema, mut page))
+    }
+    docs
+}

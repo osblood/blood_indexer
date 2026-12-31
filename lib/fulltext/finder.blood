@@ -1,0 +1,179 @@
+/// Words of a dictionary that are like something: a prefix, a regular expression, or a word with some letters wrong.
+/// Each goes through the dictionary in order and leaves out what cannot fit.
+namespace fulltext
+
+priv enum Finder {
+    Prefix { text: Vec<u8> },
+    Pattern { by: regex.Matcher, lead: Vec<u8> },
+    Fuzzy { letters: Vec<u32>, distance: u32, prefix: bool },
+}
+
+priv fn letters_of(s: str) -> Vec<u32> {
+    let (b, out, at): (Vec<u8>, Vec<u32>, u64) = (std.bytes.of_str(s), [], 0)
+    while at < b.len() { let (c, size) = letter_at(b.view_of(), at); out.push(c); at += size }
+    out
+}
+
+priv fn fuzzy_finder(text: str, distance: u8, prefix: bool) -> Finder { .Fuzzy { letters: letters_of(text), distance: distance.to_u32(), prefix } }
+
+/// The dictionary of Tantivy can only fit a whole word, so what says where a word begins or ends is refused, and so is a
+/// repetition that takes as little as it can.
+priv fn pattern_finder(pattern: str) -> Finder fails { Refused } {
+    let i: u64 = 0
+    let n = pattern.len()
+    let in_class = false
+    while i < n {
+        let c = pattern.byte(i)
+        if c == '\\' {
+            if i + 1 < n && !in_class { match pattern.byte(i + 1) { 'b' | 'B' | 'A' | 'z' => fail Refused { text: NO_EMPTY.clone(), unreadable: true }, _ => () } }
+            i += 2
+            continue
+        }
+        if in_class { if c == ']' { in_class = false } }
+        else if c == '[' { in_class = true; if i + 1 < n && pattern.byte(i + 1) == '^' { i += 1 }; if i + 1 < n && pattern.byte(i + 1) == ']' { i += 1 } }
+        else if c == '^' || c == '$' { fail Refused { text: NO_EMPTY.clone(), unreadable: true } }
+        else if (c == '*' || c == '+' || c == '?' || c == '}') && i + 1 < n && pattern.byte(i + 1) == '?' { fail Refused { text: NO_LAZY.clone(), unreadable: true } }
+        i += 1
+    }
+    let by = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true }) catch { e => fail Refused { text: "An invalid argument was passed: 'RegexQueryError: ${e.why}'", unreadable: true } }
+    .Pattern { by, lead: lead_of(pattern) }
+}
+
+priv const NO_EMPTY: str = "An invalid argument was passed: 'RegexQueryError: Empty match operators are not allowed (hopefully temporary).'"
+priv const NO_LAZY: str = "An invalid argument was passed: 'RegexQueryError: Lazy reptition operators such as '+?' are not allowed.'"
+
+/// The bytes with which every word that fits begins, as far as that is easy to say.
+priv fn lead_of(pattern: str) -> Vec<u8> {
+    let lead: Vec<u8> = []
+    if pattern.contains("|") || pattern.contains("(?") { return lead }
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == ' ' || c == '/' || c == ':' || c == ','
+        let next = if i + 1 < pattern.len() { pattern.byte(i + 1) } else { 0 }
+        if !plain || next == '*' || next == '?' || next == '{' { break }
+        lead.push(c)
+        i += 1
+    }
+    lead
+}
+
+/// Gives the list of each word that fits.
+priv fn find_words(x: segments.Dictionary, d: [u8], by: Finder, take: (segments.List) -> ()) {
+    match by {
+        .Prefix { text } => {
+            let w = x.words()
+            if !w.seek(d, text.view_of()) { return () }
+            while std.bytes.starts_with(w.word.view_of(), text.view_of()) {
+                // A dot in a pattern is no line end, and a prefix is the pattern `text.*`.
+                if std.bytes.find_byte_opt(w.word.view_of()[text.len()..], 10) is .None { take(w.list) }
+                if !w.next(d) { return () }
+            }
+        },
+        .Pattern { by, lead } => {
+            let w = x.words()
+            if !w.seek(d, lead.view_of()) { return () }
+            while std.bytes.starts_with(w.word.view_of(), lead.view_of()) {
+                if regex.matches_bytes(by, w.word.view_of()) { take(w.list) }
+                if !w.next(d) { return () }
+            }
+        },
+        .Fuzzy { letters, distance, prefix } => find_near(x, d, letters, distance, prefix, take),
+    }
+}
+
+/// So many words are passed over one by one before it is worth a search in the dictionary. Less than a block of it. Measured.
+priv const WALK: u64 = 16
+
+/// Goes through the dictionary with, for each letter of a word, how far each beginning of what is looked for is from it.
+/// Words share their beginnings, so most of that is there already for the next word; and where no beginning is near enough
+/// any more, all words that begin like that are passed over.
+priv fn find_near(x: segments.Dictionary, d: [u8], letters: Vec<u32>, distance: u32, prefix: bool, take: (segments.List) -> ()) {
+    let width = letters.len() + 1
+    // Row r: the distances after r letters of the word. `ends[r]`: how many bytes those letters are. `near[r]`: the word is near
+    // enough already with these letters, for a search by prefix.
+    let rows: Vec<u32> = [i.to_u32() for i in 0..width]
+    let ends: Vec<u64> = [0]
+    let seen: Vec<u32> = [0]
+    let near: Vec<bool> = [prefix && width - 1 <= distance.to_u64()]
+    let w = x.words()
+    let more = w.next(d)
+    while more {
+        // Only the letters that this word has in common with the last one stay.
+        while ends.len() > 1 && ends[ends.len() - 1] > w.shared { ends.truncate(ends.len() - 1); seen.truncate(ends.len()); near.truncate(ends.len()) }
+        let (at, dead): (u64, bool) = (ends[ends.len() - 1], false)
+        while at < w.word.len() && !near[near.len() - 1] {
+            let (c, size) = letter_at(w.word.view_of(), at)
+            at += size
+            let r = ends.len()
+            while rows.len() < (r + 1) * width { rows.push(0) }
+            let least = next_row(mut rows, width, r, letters, seen, c, prefix, distance)
+            ends.push(at)
+            seen.push(c)
+            near.push(prefix && rows[r * width + width - 1] <= distance)
+            if least > distance && !(prefix && near[r]) { dead = true; break }
+        }
+        let last = ends.len() - 1
+        if !dead && (near[last] || (ends[last] == w.word.len() && rows[last * width + width - 1] <= distance)) { take(w.list) }
+        if !dead { more = w.next(d); continue }
+        // Past all words that begin with these letters.
+        let stem = ends[last]
+        more = w.next(d)
+        let steps: u64 = 0
+        let common = if more { w.shared } else { 0 }
+        while more && common >= stem {
+            steps += 1
+            if steps > WALK {
+                let after = behind(w.word.view_of()[0..stem])
+                more = !after.is_empty() && w.seek(d, after.view_of())
+                w.shared = 0
+                common = 0
+            } else { more = w.next(d); if w.shared < common { common = w.shared } }
+        }
+        if more { w.shared = common }
+    }
+}
+
+/// The first bytes that come after all that begins with `b`. Empty: there are none.
+priv fn behind(b: [u8]) -> Vec<u8> {
+    let v = b.to_vec()
+    while v.len() > 0 && v[v.len() - 1] == 255 { v.truncate(v.len() - 1) }
+    if v.len() > 0 { let n = v.len() - 1; v[n] = v[n] + 1 }
+    v
+}
+
+/// A letter, or a byte that is not part of one (a number has those).
+priv fn letter_at(b: [u8], at: u64) -> (u32, u64) {
+    let c = b[at].to_u32()
+    if c < 128 { return (c, 1) }
+    let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+    if size == 1 || at + size > b.len { return (0x110000 + c, 1) }
+    let x = c & (0x7fu32 >> size.to_u32())
+    for i in 1..size { if (b[at + i] & 0xc0) != 0x80 { return (0x110000 + c, 1) }; x = (x << 6) | (b[at + i] & 0x3f).to_u32() }
+    (x, size)
+}
+
+/// Row `r` from the ones before it; gives its least number. `swaps`: two letters that changed places are one step. Only what
+/// lies at most `most` beside the diagonal can be `most` or less, so the rest is not worked out: it counts as `most + 1`.
+priv fn next_row(mut rows: Vec<u32>, width: u64, r: u64, letters: Vec<u32>, seen: Vec<u32>, c: u32, swaps: bool, most: u32) -> u32 {
+    let (above, here, band, far) = ((r - 1) * width, r * width, most.to_u64(), most + 1)
+    rows[here + width - 1] = far
+    let from = if r > band { r - band } else { 0 }
+    if from >= width { return far }
+    let to = if r + band < width { r + band } else { width - 1 }
+    let least = far
+    if from == 0 { rows[here] = r.to_u32(); least = r.to_u32(); from = 1 } else { rows[here + from - 1] = far }
+    // The row above ends one earlier.
+    if r + band < width { rows[above + to] = far }
+    for i in from..to + 1 {
+        let n = rows[above + i - 1] + (if letters[i - 1] == c { 0 } else { 1 })
+        let up = rows[above + i] + 1
+        let left = rows[here + i - 1] + 1
+        if up < n { n = up }
+        if left < n { n = left }
+        if swaps && r > 1 && i > 1 && letters[i - 1] == seen[r - 1] && letters[i - 2] == c { let x = rows[here - 2 * width + i - 2] + 1; if x < n { n = x } }
+        rows[here + i] = n
+        if n < least { least = n }
+    }
+    least
+}

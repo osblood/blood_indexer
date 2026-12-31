@@ -1,0 +1,36 @@
+# hero_indexer.docs — search & count types
+
+# field must be a u64, i64, f64 or date field declared fast. A row with no value
+# comes last in both directions; equal values keep one fixed order, so pages over
+# an unchanged index neither repeat nor skip a row. Dates sort by whole seconds.
+SortBy = {
+  field:       str
+  descending?: bool # ?=false
+}
+
+DocSearchReq = {
+  db:      str
+  query?:  QuerySpec # ?=match all
+  limit?:  u32       # ?=10 (0=10)
+  offset?: u32       # ?=0
+  sort?:   SortBy    # ?=best score first
+}
+
+# multi_doc holds only fields with >1 value (doc holds last value for those)
+SearchHit = {
+  score:      f32          # 0 when sorted by a field
+  doc:        {str: str}
+  multi_doc?: {str: [str]} # ?=none
+}
+
+DocSearchResult = {
+  total_hits: u64
+  hits:       [SearchHit]
+  took_ms:    u64         # ms
+  sorted?:    bool        # true when `sort` was applied; absent = by score
+}
+
+DocCountReq = {
+  db:     str
+  query?: QuerySpec # ?=count all
+}

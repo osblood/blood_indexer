@@ -1,0 +1,414 @@
+/// The list of a word: in which documents it is, how often, and where.
+///
+/// ```text
+/// list    with 128 documents or more: the peaks of all of it, 24 bytes for each block, and then the blocks
+///           last u32, where u32, places before it u32, bits of the documents u8, bits of the counts u8, 0 u16, peaks 4 * 2 u8
+///         a block: the steps from document to document, and the counts, packed
+///         what is left after the last whole block: a step and if the count is 1 in one number, then the count if it is not
+/// places  how many u.., the bits of each whole block u8, the whole blocks packed, and then what is left, each a number
+/// ```
+///
+/// The peaks of a block say what the best score in it can be: pairs of a length and a count, so that each document of the
+/// block is not shorter than one of them with not more words. With them a search passes over whole blocks.
+namespace segments
+
+pub const NO_DOC: u32 = 0xffffffff
+priv const ENTRY: u64 = 24
+pub const PEAKS: u64 = 4
+/// The bits of a block that is not packed.
+priv const LOOSE: u8 = 255
+
+/// Where the list of a word stands in the file.
+@derive(Copy)
+pub struct List { pub df: u32, priv at: u64, priv size: u64, priv places: u64 }
+
+// ---- writing
+
+pub struct ListOut {
+    priv with_places: bool
+    priv docs: Vec<u32>
+    priv counts: Vec<u32>
+    priv before: u32
+    priv df: u32
+    priv entries: Vec<u8>
+    priv body: Vec<u8>
+    priv peaks: [(u8, u8); 4]
+    priv highest: [(u8, u8); 4]
+    /// Places before this block, and in all.
+    priv first_place: u32
+    priv places: u32
+    priv steps: Vec<u32>
+    priv widths: Vec<u8>
+    priv packed: Vec<u8>
+}
+
+priv const NO_PEAKS: [(u8, u8); 4] = [(255, 0), (255, 0), (255, 0), (255, 0)]
+
+pub fn ListOut.new(with_places: bool) -> ListOut {
+    ListOut { with_places, docs: [], counts: [], before: NO_DOC, df: 0, entries: [], body: [], peaks: NO_PEAKS, highest: NO_PEAKS, first_place: 0, places: 0, steps: [], widths: [], packed: [] }
+}
+
+/// Room for a document of that length and count among the peaks.
+priv fn raise(mut peaks: [(u8, u8); 4], length: u8, count: u32) {
+    let c = if count > 255 { 255u8 } else { count.to_u8() }
+    for i in 0..PEAKS { let (l, n) = peaks[i]; if l <= length && n >= c { return () } }
+    // What the new one covers goes; the rest stays in order of length.
+    let kept: [(u8, u8); 5] = [(255, 0), (255, 0), (255, 0), (255, 0), (255, 0)]
+    let (n, placed): (u64, bool) = (0, false)
+    for i in 0..PEAKS {
+        let (l, m) = peaks[i]
+        if m == 0 || (l >= length && m <= c) { continue }
+        if !placed && l > length { kept[n] = (length, c); n += 1; placed = true }
+        kept[n] = (l, m)
+        n += 1
+    }
+    if !placed { kept[n] = (length, c); n += 1 }
+    if n > PEAKS {
+        // Two neighbours become one that covers both: those with the least between them in length.
+        let (at, least): (u64, u8) = (0, 255)
+        for i in 0..PEAKS { let gap = kept[i + 1].0 - kept[i].0; if gap < least { least = gap; at = i } }
+        kept[at] = (kept[at].0, kept[at + 1].1)
+        for i in at + 1..PEAKS { kept[i] = kept[i + 1] }
+        kept[PEAKS] = (255, 0)
+    }
+    for i in 0..PEAKS { peaks[i] = kept[i] }
+}
+
+/// The next document. `length` is the code of its length; `at` its places, in order, when they are kept.
+pub fn ListOut.add(mut o: ListOut, doc: u32, count: u32, length: u8) {
+    o.docs.push(doc)
+    o.counts.push(count)
+    o.df += 1
+    raise(mut o.peaks, length, count)
+    if o.with_places { o.places += count }
+    if o.docs.len() == BLOCK { o.block() }
+}
+
+/// One place of the document that was added last, as a step from the one before it.
+@inline
+pub fn ListOut.place(mut o: ListOut, step: u32) {
+    o.steps.push(step)
+    if o.steps.len() == BLOCK {
+        let bits = width_of(o.steps.view_of())
+        o.widths.push(bits.to_u8())
+        pack(o.steps.view_of(), bits, mut o.packed)
+        o.steps.clear()
+    }
+}
+
+pub fn ListOut.entry(mut o: ListOut, last: u32, doc_bits: u8, count_bits: u8) {
+    o.entries.push_u32_le(last)
+    o.entries.push_u32_le(o.body.len().to_u32())
+    o.entries.push_u32_le(o.first_place)
+    o.entries.push(doc_bits)
+    o.entries.push(count_bits)
+    o.entries.push_u16_le(0)
+    for i in 0..PEAKS { let (l, c) = o.peaks[i]; o.entries.push(l); o.entries.push(c); if c > 0 { raise(mut o.highest, l, c.to_u32()) } }
+    o.peaks = NO_PEAKS
+    o.first_place = o.places
+}
+
+@overflow(wrap)
+pub fn ListOut.block(mut o: ListOut) {
+    let last = o.docs[BLOCK - 1]
+    let p = o.before
+    for i in 0..BLOCK { let d = o.docs[i]; o.docs[i] = d - p - 1; p = d; o.counts[i] -= 1 }
+    let (a, b) = (width_of(o.docs.view_of()), width_of(o.counts.view_of()))
+    o.entry(last, a.to_u8(), b.to_u8())
+    pack(o.docs.view_of(), a, mut o.body)
+    if o.with_places { pack(o.counts.view_of(), b, mut o.body) }
+    o.before = last
+    o.docs.clear()
+    o.counts.clear()
+}
+
+/// Writes the list to the end of `out`, and is ready for the next word.
+@overflow(wrap)
+pub fn ListOut.finish(mut o: ListOut, at: u64, mut out: Vec<u8>) -> List {
+    let start = out.len()
+    let left = o.docs.len()
+    if o.df.to_u64() >= BLOCK {
+        if left > 0 { o.entry(o.docs[left - 1], LOOSE, 0) }
+        for (l, c) in o.highest { out.push(l); out.push(c) }
+        out.push_bytes(o.entries.view_of())
+        out.push_bytes(o.body.view_of())
+    }
+    let p = o.before
+    for i in 0..left {
+        let (d, c) = (o.docs[i], o.counts[i])
+        let step = (d - p - 1).to_u64()
+        if o.with_places {
+            put_var(mut out, (step << 1) | (if c == 1 { 1 } else { 0 }))
+            if c != 1 { put_var(mut out, c.to_u64()) }
+        } else { put_var(mut out, step) }
+        p = d
+    }
+    let size = out.len() - start
+    if o.with_places {
+        put_var(mut out, o.places.to_u64())
+        out.push_bytes(o.widths.view_of())
+        out.push_bytes(o.packed.view_of())
+        for s in o.steps { put_var(mut out, s.to_u64()) }
+    }
+    let l = List { df: o.df, at, size, places: out.len() - start - size }
+    o.docs.clear(); o.counts.clear(); o.entries.clear(); o.body.clear(); o.steps.clear(); o.widths.clear(); o.packed.clear()
+    o.before = NO_DOC; o.df = 0; o.peaks = NO_PEAKS; o.highest = NO_PEAKS; o.first_place = 0; o.places = 0
+    l
+}
+
+// ---- reading
+
+/// Walks through a list. `d` in all that follows is the file that the list is in.
+pub struct Cursor {
+    pub list: List
+    priv with_places: bool
+    /// The blocks, and which one is in `docs`.
+    pub blocks: u64
+    pub block: u64
+    priv body: u64
+    pub docs: Vec<u32>
+    pub counts: Vec<u32>
+    /// The counts of a packed block are unpacked when the first one is asked for.
+    priv counts_at: u64
+    priv count_bits: u8
+    pub size: u64
+    pub i: u64
+    /// The document it stands on; `NO_DOC` at the end.
+    pub doc: u32
+    /// The last document of the block.
+    pub last: u32
+    priv first_place: u64
+    /// The places before document `upto` of the block.
+    priv upto: u64
+    priv sum: u64
+}
+
+pub fn List.cursor(l: List, d: [u8], with_places: bool) -> Cursor {
+    let blocks = if l.df.to_u64() >= BLOCK { (l.df.to_u64() + BLOCK - 1) / BLOCK } else { 0 }
+    let c = Cursor {
+        list: l, with_places, blocks, block: 0, body: l.at + PEAKS * 2 + blocks * ENTRY, docs: std.Vec.filled(BLOCK, 0u32), counts: std.Vec.filled(BLOCK, 1u32),
+        counts_at: 0, count_bits: 0, size: 0, i: 0, doc: NO_DOC, last: NO_DOC, first_place: 0, upto: 0, sum: 0,
+    }
+    if l.df == 0 { return c }
+    if blocks == 0 { c.loose(d, l.at, l.df.to_u64(), NO_DOC) } else { c.load(d, 0) }
+    c.doc = c.docs[0]
+    c
+}
+
+@inline
+pub fn Cursor.entry(c: Cursor, block: u64) -> u64 { c.list.at + PEAKS * 2 + block * ENTRY }
+
+@overflow(wrap)
+pub fn Cursor.loose(mut c: Cursor, d: [u8], from: u64, n: u64, before: u32) {
+    let (at, p) = (from, before)
+    for i in 0..n {
+        let x = take_var(d, mut at)
+        if c.with_places {
+            c.counts[i] = if (x & 1) == 1 { 1 } else { take_var(d, mut at).to_u32() }
+            x >>= 1
+        }
+        p = p + x.to_u32() + 1
+        c.docs[i] = p
+    }
+    c.size = n
+    c.last = p
+    c.i = 0
+    c.count_bits = 0
+    c.counts_at = 0
+}
+
+/// Unpacks a block of a list that has blocks.
+@overflow(wrap)
+pub fn Cursor.load(mut c: Cursor, d: [u8], block: u64) {
+    let e = c.entry(block)
+    let at = c.body + std.bytes.load_u32_le(d, e + 4).to_u64()
+    let before = if block == 0 { NO_DOC } else { std.bytes.load_u32_le(d, e - ENTRY) }
+    c.block = block
+    c.first_place = std.bytes.load_u32_le(d, e + 8).to_u64()
+    c.upto = 0
+    c.sum = 0
+    let bits = d[e + 12]
+    if bits == LOOSE { c.loose(d, at, c.list.df.to_u64() - block * BLOCK, before); return () }
+    unpack(d, at, bits.to_u32(), mut c.docs.view_of_mut())
+    let p = before
+    for x in mut c.docs { p = p + x + 1; x = p }
+    c.last = p
+    c.size = BLOCK
+    c.i = 0
+    c.counts_at = if c.with_places { at + packed_size(bits.to_u32()) } else { 0 }
+    c.count_bits = d[e + 13]
+}
+
+/// How often the word is in this document.
+@inline
+pub fn Cursor.count(mut c: Cursor, d: [u8]) -> u32 {
+    if c.counts_at != 0 { c.unpack_counts(d) }
+    c.counts[c.i]
+}
+
+@overflow(wrap)
+pub fn Cursor.unpack_counts(mut c: Cursor, d: [u8]) {
+    unpack(d, c.counts_at, c.count_bits.to_u32(), mut c.counts.view_of_mut())
+    for x in mut c.counts { x = x + 1 }
+    c.counts_at = 0
+}
+
+@inline
+pub fn Cursor.next(mut c: Cursor, d: [u8]) -> u32 {
+    c.i += 1
+    if c.i < c.size { c.doc = c.docs[c.i] } else { c.turn(d) }
+    c.doc
+}
+
+pub fn Cursor.turn(mut c: Cursor, d: [u8]) {
+    if c.block + 1 < c.blocks { c.load(d, c.block + 1); c.doc = c.docs[0] } else { c.doc = NO_DOC; c.last = NO_DOC; c.block = c.blocks }
+}
+
+/// Goes to the first document that is not before `to`.
+pub fn Cursor.seek(mut c: Cursor, d: [u8], to: u32) -> u32 {
+    if to <= c.doc { return c.doc }
+    if to > c.last {
+        let b = c.block_with(d, to)
+        if b >= c.blocks { c.doc = NO_DOC; c.last = NO_DOC; c.block = c.blocks; return NO_DOC }
+        c.load(d, b)
+    }
+    // Halves what is left; the last one is not before `to`.
+    let (low, high) = (c.i, c.size - 1)
+    while low < high {
+        let mid = (low + high) / 2
+        if c.docs[mid] < to { low = mid + 1 } else { high = mid }
+    }
+    c.i = low
+    c.doc = c.docs[low]
+    c.doc
+}
+
+/// The first block from here on whose last document is not before `to`; `blocks` when there is none.
+pub fn Cursor.block_with(c: Cursor, d: [u8], to: u32) -> u64 {
+    if c.block >= c.blocks { return c.blocks }
+    let (low, step): (u64, u64) = (c.block, 1)
+    while low + step < c.blocks && std.bytes.load_u32_le(d, c.entry(low + step)) < to { low += step; step *= 2 }
+    let high = if low + step < c.blocks { low + step } else { c.blocks }
+    while low < high {
+        let mid = (low + high) / 2
+        if std.bytes.load_u32_le(d, c.entry(mid)) < to { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Pairs of a length and a count (255: that or more) that cover all documents of a block; no block: of the whole list. Only
+/// for a list with blocks.
+pub fn Cursor.peak(c: Cursor, d: [u8], block: Option<u64>, i: u64) -> (u8, u8) {
+    let at = (match block { .Some(b) => c.entry(b) + 16, .None => c.list.at }) + i * 2
+    (d[at], d[at + 1])
+}
+
+/// The last document of a block of a list with blocks.
+@inline
+pub fn Cursor.last_of(c: Cursor, d: [u8], block: u64) -> u32 { std.bytes.load_u32_le(d, c.entry(block)) }
+
+/// The number of the first place of this document among all places of the word.
+pub fn Cursor.place_number(mut c: Cursor, d: [u8]) -> u64 {
+    if c.counts_at != 0 { c.unpack_counts(d) }
+    while c.upto < c.i { c.sum += c.counts[c.upto].to_u64(); c.upto += 1 }
+    c.first_place + c.sum
+}
+
+/// The places of a word. They are read forward.
+pub struct Places {
+    priv widths: u64
+    priv whole: u64
+    priv total: u64
+    priv block: u64
+    priv at: u64
+    priv steps: Vec<u32>
+}
+
+pub fn Places.none() -> Places { Places { widths: 0, whole: 0, total: 0, block: 0, at: 0, steps: [] } }
+
+pub fn List.places(l: List, d: [u8]) -> Places {
+    let at = l.at + l.size
+    let total = take_var(d, mut at)
+    Places { widths: at, whole: total / BLOCK, total, block: 0xffffffff, at: at + total / BLOCK, steps: std.Vec.filled(BLOCK, 0u32) }
+}
+
+pub fn Places.load(mut p: Places, d: [u8], block: u64) {
+    if p.block == 0xffffffff { p.block = 0 }
+    while p.block < block { p.at += packed_size(d[p.widths + p.block].to_u32()); p.block += 1 }
+    if block < p.whole { unpack(d, p.at, d[p.widths + block].to_u32(), mut p.steps.view_of_mut()) }
+    else { let at = p.at; for i in 0..p.total - p.whole * BLOCK { p.steps[i] = take_var(d, mut at).to_u32() } }
+}
+
+/// The places number `from` and the `n - 1` after it, those of one document, into `out`; `add` comes on top of each.
+pub fn Places.read(mut p: Places, d: [u8], from: u64, n: u32, add: u32, mut out: Vec<u32>) {
+    out.clear()
+    let at = add
+    for i in from..from + n.to_u64() {
+        let b = i / BLOCK
+        if b != p.block { p.load(d, b) }
+        at += p.steps[i % BLOCK]
+        out.push(at)
+    }
+}
+
+priv fn test_list(n: u64, gap: u64) -> (Vec<u8>, List, Vec<(u32, Vec<u32>)>) {
+    let o = ListOut.new(true)
+    let all: Vec<(u32, Vec<u32>)> = []
+    let doc: u32 = 0
+    for i in 0..n {
+        let r = std.hash.mix64(i + n)
+        doc += (r % gap).to_u32() + (if i == 0 { 0 } else { 1 })
+        let places: Vec<u32> = []
+        let p: u32 = 0
+        for j in 0..(r >> 20) % 5 + 1 { p += ((r >> (j * 7)) % 90).to_u32() + 1; places.push(p) }
+        o.add(doc, places.len().to_u32(), (r % 30).to_u8())
+        let last: u32 = 0
+        for x in places { o.place(x - last); last = x }
+        all.push((doc, move places))
+    }
+    let out: Vec<u8> = [1, 2, 3]
+    let l = o.finish(3, mut out)
+    (move out, l, move all)
+}
+
+test "a list gives back documents, counts and places" {
+    for n in [1u64, 5, 127, 128, 129, 256, 1000] {
+        let (d, l, all) = test_list(n, 40)
+        let c = l.cursor(d.view_of(), true)
+        let p = l.places(d.view_of())
+        let got: Vec<u32> = []
+        for (doc, places) in all {
+            assert c.doc == doc && c.count(d.view_of()).to_u64() == places.len()
+            let from = c.place_number(d.view_of())
+            p.read(d.view_of(), from, c.count(d.view_of()), 0, mut got)
+            assert got == places
+            let _ = c.next(d.view_of())
+        }
+        assert c.doc == NO_DOC
+    }
+}
+
+test "seek finds the same as walking" {
+    let (d, l, all) = test_list(3000, 9)
+    for step in [1u32, 7, 100, 900, 5000] {
+        let c = l.cursor(d.view_of(), true)
+        let (i, to): (u64, u32) = (0, 0)
+        while c.doc != NO_DOC {
+            to += step
+            while i < all.len() && all[i].0 < to { i += 1 }
+            let got = c.seek(d.view_of(), to)
+            if i < all.len() { assert got == all[i].0; assert c.count(d.view_of()).to_u64() == all[i].1.len() } else { assert got == NO_DOC }
+        }
+    }
+}
+
+test "peaks cover all, in four pairs" {
+    let peaks = NO_PEAKS
+    let all: Vec<(u8, u32)> = [((std.hash.mix64(i) % 60).to_u8() + 1, (std.hash.mix64(i * 7 + 1) % 300).to_u32() + 1) for i in 0..60]
+    for (l, c) in all { raise(mut peaks, l, c) }
+    for (l, c) in all {
+        let covered = false
+        for (a, b) in peaks { if a <= l && (b == 255 || b.to_u32() >= c) { covered = true } }
+        assert covered
+    }
+}

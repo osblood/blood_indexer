@@ -1,0 +1,102 @@
+/// Documents and schemas of the wire, as the index has them, and back.
+namespace indexer.documents
+
+priv fn no(text: str) -> indexer.asked.No { indexer.asked.No { text: text.clone() } }
+
+/// A name that a caller gives, as we keep it: no capitals, and `_` for blanks and most signs. It is also the name of the folder.
+pub fn name_of(asked: str) -> str fails { indexer.asked.No } {
+    let (s, name, signs): (str, str, str) = (asked.trim().clone(), "", ",-\"'#!()[]=+<>@$%^&*")
+    let under = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 128 { continue }
+        let one = s[i..i + 1]
+        if c == ' ' || (c >= 9 && c <= 13) || signs.contains(one) { if !under { name.push("_") }; under = true } else { name.push(one); under = false }
+    }
+    name = name.lower()
+    if name.replace("_", "").is_empty() { fail no("'db' must name a database; ${typed.quoted(asked)} does not") }
+    if !indexes.is_name(name) { fail no("'db' must be a plain name of letters, digits and '_'; ${typed.quoted(asked)} keeps a character a database name cannot hold") }
+    name
+}
+
+pub fn schema_of(name: str, defs: Vec<indexer.db.SchemaFieldDef>) -> Vec<segments.Field> fails { indexer.asked.No } {
+    let schema: Vec<segments.Field> = []
+    for d in defs {
+        let bad = if d.name.is_empty() || d.name.starts_with("-") { "${typed.quoted(d.name)} is not a valid field name" }
+            else if segments.field_of(schema, d.name) is .Some(_) { "field ${typed.quoted(d.name)} is declared twice" } else { "" }
+        if bad != "" { fail no("invalid schema for '$name': $bad") }
+        let kind: segments.Kind = match d.field_type { .Text | .Str => .Text, .U64 => .U64, .I64 => .I64, .F64 => .F64, .Date => .Date, .Bytes => .Bytes, .Json => .Json, .Bool => .Bool, .Ip => .Ip }
+        let cut = d.field_type == .Text || d.field_type == .Json
+        let cutter: words.Cutter = .Raw
+        if cut && d.indexed {
+            let asked = if d.tokenizer.trim().is_empty() { "default" } else { d.tokenizer.clone() }
+            cutter = words.Cutter.of(asked) ?? fail no("invalid schema for '$name': field ${typed.quoted(d.name)} names the unknown tokenizer ${typed.quoted(asked)}")
+        }
+        schema.push(segments.Field { name: d.name.clone(), kind, cutter, places: d.field_type == .Text && d.indexed, stored: d.stored, indexed: d.indexed, fast: d.fast })
+    }
+    schema
+}
+
+/// A text that is kept as one word reads as `str`, also when it was made as `text`.
+pub fn schema_back(schema: [segments.Field]) -> Vec<indexer.db.SchemaField> {
+    let out: Vec<indexer.db.SchemaField> = []
+    for f in schema {
+        let field_type: indexer.db.FieldType = match f.kind {
+            .Text => if f.indexed && f.cutter == .Raw { .Str } else { .Text },
+            .U64 => .U64, .I64 => .I64, .F64 => .F64, .Date => .Date, .Bytes => .Bytes, .Json => .Json, .Bool => .Bool, .Ip => .Ip,
+        }
+        out.push(indexer.db.SchemaField { name: f.name.clone(), field_type, stored: f.stored, indexed: f.indexed, fast: f.fast })
+    }
+    out
+}
+
+priv fn field_number(schema: [segments.Field], name: str) -> u64 fails { indexer.asked.No } {
+    for i in 0..schema.len { if schema[i].name == name { return i } }
+    fail no("field not found: $name")
+}
+
+pub fn doc_of(schema: [segments.Field], d: indexer.docs.Document) -> segments.Doc fails { indexer.asked.No } {
+    let doc = segments.Doc {}
+    for name in d.multi_fields.keys() {
+        let n = field_number(schema, name)?
+        if schema[n].kind != .Text { fail no("multi_fields is for text fields; `$name` is not one") }
+        for v in d.multi_fields.get_cloned(name) ?? [] { doc.values.push((n.to_u32(), .Text { text: v.clone() })) }
+    }
+    for name in d.fields.keys() {
+        let n = field_number(schema, name)?
+        let raw = d.fields.get_cloned(name) ?? ""
+        // An empty text says that there is no value, but for a text.
+        if raw.is_empty() && schema[n].kind != .Text { continue }
+        let v: segments.Value = typed.value_of(schema[n], raw) catch { typed.Wrong { takes } => fail no(if takes == "" { "field `$name` cannot be set from text" } else { "field `$name` takes $takes; ${typed.quoted(raw)} is not one" }) }
+        doc.values.push((n.to_u32(), v))
+    }
+    doc
+}
+
+/// The word by which `doc_delete` and `doc_upsert` find documents.
+pub fn key_of(schema: [segments.Field], name: str, value: str) -> (u32, Vec<u8>) fails { indexer.asked.No } {
+    let n = field_number(schema, name)?
+    (n.to_u32(), typed.word_of(schema[n], value) catch { typed.Wrong { takes } => fail no("`$name`: Invalid query: $takes") })
+}
+
+/// The next upsert must find this document again: one word for the whole value, and the document carries it.
+pub fn check_key(schema: [segments.Field], name: str, key: Vec<u8>, d: indexer.docs.Document) fails { indexer.asked.No } {
+    let f = schema[field_number(schema, name)?]
+    let exact = f.indexed && ((f.kind == .Text && f.cutter == .Raw) || f.kind == .U64 || f.kind == .I64)
+    let own: Option<Vec<u8>> = match d.fields.get_cloned(name) { .Some(raw) => try typed.word_of(f, raw), .None => .None }
+    if !exact || own != .Some(key.clone()) { fail no("`$name` cannot key an upsert: it must be an indexed str, u64 or i64 field carried by the document with that value") }
+}
+
+pub fn hit_of(schema: [segments.Field], score: f32, doc: segments.Doc) -> indexer.docs.SearchHit {
+    let (last, all): (Map<str, str>, Map<str, Vec<str>>) = (Map.new(), Map.new())
+    let counts = std.Vec.filled(schema.len, 0u32)
+    for v in doc.values { counts[v.0.to_u64()] += 1 }
+    for i in 0..doc.values.len() {
+        let n = doc.values[i].0
+        let name = schema[n.to_u64()].name.clone()
+        let text = typed.text_of(doc.values[i].1)
+        if counts[n.to_u64()] > 1 { let l = all.get_cloned(name) ?? []; l.push(text.clone()); all.insert(name.clone(), l) }
+        last.insert(name, text)
+    }
+    indexer.docs.SearchHit { score, doc: last, multi_doc: if all.is_empty() { .None } else { .Some(all) } }
+}

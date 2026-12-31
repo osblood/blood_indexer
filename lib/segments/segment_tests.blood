@@ -1,0 +1,105 @@
+namespace segments
+
+priv fn test_schema() -> Vec<Field> {
+    [Field { name: "id", kind: .Text, stored: true, indexed: true },
+     Field { name: "body", kind: .Text, cutter: .Default, places: true, stored: true, indexed: true },
+     Field { name: "n", kind: .I64, stored: true, indexed: true, fast: true }]
+}
+
+priv fn random_doc(i: u64) -> Doc {
+    let doc = Doc { values: [(0, .Text { text: "doc$i" })] }
+    for part in 0..std.hash.mix64(i) % 3 {
+        let text = ""
+        for j in 0..std.hash.mix64(i * 31 + part) % 40 { let r = std.hash.mix64(i * 1000 + part * 100 + j); text.push("w${(r % 50) * (r >> 32) % 60} ") }
+        doc.values.push((1, .Text { text }))
+    }
+    if i % 5 != 0 { doc.values.push((2, .I64 { n: (i % 100).to_i64() - 50 })) }
+    doc
+}
+
+/// All that a segment holds, as text.
+priv fn told(s: Segment, schema: Vec<Field>) -> str {
+    let (out, d): (str, [u8]) = ("", s.data())
+    let page = Page.new()
+    for doc in 0..s.docs {
+        for (f, v) in s.doc(doc, schema, mut page).values { out.push("$f=${std.bytes.to_str(v.word().view_of()) ?? "?"};") }
+        for f in s.fields { out.push("${length_at(f, d, doc)},"); if f.column.there && f.column.has(d, doc) { out.push("${f.column.value(d, doc)}") } }
+        out.push("\n")
+    }
+    for f in s.fields {
+        out.push("tokens ${f.tokens}\n")
+        let w = f.words.words()
+        let room: Vec<u32> = []
+        while w.next(d) {
+            out.push("${std.bytes.to_str(w.word.view_of()) ?? "?"}:")
+            let c = w.list.cursor(d, f.places)
+            let p = if f.places { w.list.places(d) } else { Places.none() }
+            while c.doc != NO_DOC {
+                out.push(" ${c.doc}")
+                if f.places { let n = c.count(d); p.read(d, c.place_number(d), n, 0, mut room); for x in room { out.push("/$x") } }
+                let _ = c.next(d)
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn build(dir: str, id: u64, docs: Vec<u64>, schema: Vec<Field>) needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+    let b = Builder.new(schema)
+    for i in docs { b.add(schema, random_doc(i)) }
+    b.write(schema, dir, id)?
+}
+
+priv fn told_file(dir: str, id: u64, schema: Vec<Field>) -> str needs { std.sys.Fs } fails { Broken } {
+    let s = Segment.open(dir, id, schema)?
+    let t = told(s, schema)
+    Segment.close(move s)
+    t
+}
+
+test "a small segment holds what was put in" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/i")?
+        let schema = test_schema()
+        let b = Builder.new(schema)
+        b.add(schema, Doc { values: [(0, .Text { text: "a" }), (1, .Text { text: "The cat, the dog" }), (1, .Text { text: "cat" })] })
+        b.add(schema, Doc { values: [(1, .Text { text: "dog ${"x".repeat(50)} cat" }), (2, .I64 { n: 3 })] })
+        b.write(schema, "/i", 1)?
+        let s = Segment.open("/i", 1, schema)?
+        let Some(l) = s.find(1, std.bytes.of_str("cat").view_of()) else { assert false; return () }
+        assert l.df == 2
+        let t = told(s, schema)
+        Segment.close(move s)
+        // The place after the end of a value is left free.
+        assert t.contains("cat: 0/1/5 1/2\n")
+        assert t.contains("the: 0/0/2\n")
+        assert t.contains("dog: 0/3 1/0\n")
+        assert t.contains("tokens 7\n")
+    }
+}
+
+test "segments that are merged are as one that was built whole" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/i")?
+        let schema = test_schema()
+        build("/i", 1, [i for i in 0..700], schema)?
+        build("/i", 2, [i for i in 700..710], schema)?
+        build("/i", 3, [i for i in 710..1500], schema)?
+        build("/i", 4, [i for i in 0..1500], schema)?
+        assert merge("/i", [1, 2, 3], [[], [], []], schema, 5, { => true })? == 1500
+        assert told_file("/i", 5, schema)? == told_file("/i", 4, schema)?
+        // Every third one goes.
+        let alive: Vec<Vec<u64>> = []
+        let first: u64 = 0
+        for n in [700u64, 10, 790] {
+            let bits = all_docs(n.to_u32())
+            for i in 0..n { if (first + i) % 3 == 0 { bits[i >> 6] &= ~(1u64 << (i & 63)) } }
+            alive.push(move bits)
+            first += n
+        }
+        build("/i", 6, [i for i in 0..1500 if i % 3 != 0], schema)?
+        assert merge("/i", [1, 2, 3], alive.view_of(), schema, 7, { => true })? == 1000
+        assert told_file("/i", 7, schema)? == told_file("/i", 6, schema)?
+    }
+}

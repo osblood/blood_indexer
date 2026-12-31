@@ -1,0 +1,8 @@
+/// The files of a full-text index: words with their lists, columns, and the documents, in segments that never change.
+Package {
+    name: "segments"
+    deps: [
+        Dep { name: "words", source: .Path { path: "../words" } },
+        Dep { name: "lz4", source: .Blood },
+    ]
+}

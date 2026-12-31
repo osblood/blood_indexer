@@ -1,0 +1,61 @@
+/// One word in one segment, what it is worth in a document, and how much it can be worth at most in a block of its list.
+namespace fulltext
+
+priv fn word_of(l: segments.List, s: segments.Segment, field: u64, weight: f32, counted: bool) -> Word {
+    let f = s.fields[field]
+    Word { c: l.cursor(s.data(), f.places), weight, counted, field, lengths: f.lengths, length: f.length, most: 0.0, block: NO_BLOCK, block_last: 0, block_most: 0.0 }
+}
+
+priv const NO_BLOCK: u64 = 0xffffffff
+/// What is said to be the most is a little more than that, for the last bit of a sum in f32.
+priv const OVER: f32 = 1.000002
+
+@inline
+priv fn length_code(w: Word, d: [u8], doc: u32) -> u64 { if w.lengths == 0 { w.length.to_u64() } else { d[w.lengths + doc.to_u64()].to_u64() } }
+
+@inline
+priv fn word_score(mut w: Word, d: [u8], norms: Norms) -> f32 {
+    let n = norms.of[w.field][length_code(w, d, w.c.doc)]
+    let tf: f32 = if w.counted { w.c.count(d).to_f32() } else { 1.0 }
+    w.weight * (tf / (tf + n))
+}
+
+priv fn peak_score(w: Word, norms: Norms, length: u8, count: u8) -> f32 {
+    if count == 0 { return 0.0 }
+    if !w.counted { return w.weight / (1.0 + norms.of[w.field][length.to_u64()]) * OVER }
+    // 255 stands for any number from there on.
+    if count == 255 { return w.weight * OVER }
+    let tf = count.to_f32()
+    w.weight * (tf / (tf + norms.of[w.field][length.to_u64()])) * OVER
+}
+
+/// Finds the most that it can be worth anywhere.
+priv fn set_most(mut w: Word, d: [u8], norms: Norms) {
+    let most: f32 = 0.0
+    if w.c.blocks == 0 {
+        for i in 0..w.c.size {
+            let tf: f32 = if w.counted { w.c.counts[i].to_f32() } else { 1.0 }
+            let x = tf / (tf + norms.of[w.field][length_code(w, d, w.c.docs[i])])
+            if x > most { most = x }
+        }
+        w.most = most * w.weight * OVER
+        w.block_most = w.most
+        w.block_last = w.c.last
+        return ()
+    }
+    for i in 0..segments.PEAKS { let (l, c) = w.c.peak(d, .None, i); let x = peak_score(w, norms, l, c); if x > most { most = x } }
+    w.most = most
+}
+
+/// Looks at the block in which `doc` is or would be, without unpacking it.
+priv fn look_at(mut w: Word, d: [u8], norms: Norms, doc: u32) {
+    if w.c.blocks == 0 { if doc > w.block_last { w.block_most = 0.0; w.block_last = NO_DOC }; return () }
+    if w.block != NO_BLOCK && doc <= w.block_last { return () }
+    let b = w.c.block_with(d, doc)
+    w.block = b
+    if b >= w.c.blocks { w.block_last = NO_DOC; w.block_most = 0.0; return () }
+    w.block_last = w.c.last_of(d, b)
+    let most: f32 = 0.0
+    for i in 0..segments.PEAKS { let (l, c) = w.c.peak(d, .Some(b), i); let x = peak_score(w, norms, l, c); if x > most { most = x } }
+    w.block_most = most
+}

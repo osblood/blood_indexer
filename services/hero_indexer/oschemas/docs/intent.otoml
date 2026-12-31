@@ -1,0 +1,118 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_indexer"
+domain  = "docs"
+summary = "hero_indexer document indexing & retrieval"
+source_hash = "sha256:2040416e82bc8d94d685194ae3da4e5679671d32be145b4ae80e78a841aff069"
+
+purposes = [
+  "add the missing document for order 1234 to the docs database",
+  "delete all old documents from the logs index where the date is older than last year",
+  "commit the pending index changes now",
+  "reload the search index to see new documents",
+  "how many documents in the tickets index have a priority field set to high",
+  "find all documents created after June 1st in the events index",
+  "list the documents that were added in the last 30 minutes to the metrics index",
+  "I added documents but they are not appearing in the search results for the products index",
+  "the index seems stale, still showing old data",
+  "the search for error in logs index is missing some entries that I know exist",
+  "show me all documents in the support index that have urgent in the title",
+  "update the description field of document id 42 in the catalog index without creating a duplicate entry",
+  "store a new configuration document in the settings index",
+  "get all documents in the books index where the genre field matches fiction",
+  "flush pending index writes",
+  "refresh the index reader for search",
+  "insert a new customer record into the customers index",
+  "what is the total number of documents in the sales index where the price field is over 100",
+  "push a batch of 200 products into the catalog index",
+  "purge all records from the archive index where the status field is deleted",
+]
+
+[[method]]
+name    = "doc_add"
+summary = "Returns opstamp"
+purposes = [
+  "insert a new document into the product database",
+  "create a new document with a timestamp field in the events index",
+  "add a document with the text content Hello World to the messages db",
+  "I need to add a new document for the product X100 to the inventory index",
+  "post a new product document to the catalog index",
+]
+
+[[method]]
+name    = "doc_add_batch"
+summary = "Atomic validation"
+purposes = [
+  "upload a batch of 50 blog posts to the blog index",
+  "submit a batch of user registrations to the users index",
+  "push a batch of 200 customer feedback entries to the feedback index",
+  "add a batch of 1000 product reviews to the reviews index",
+  "insert batch of 500 orders into the 'orders' index from cron job",
+]
+
+[[method]]
+name    = "doc_delete"
+summary = "Buffered"
+purposes = [
+  "delete all documents where the status field is 'archived'",
+  "clear all documents in the articles index that have an unknown author",
+  "remove all documents in the inventory index where the discontinued field is true",
+  "need to purge documents with a specific tag value",
+  "wipe all documents in the logs database where the expired field is true",
+]
+
+[[method]]
+name    = "doc_upsert"
+summary = "Atomic delete+add, returns opstamp"
+purposes = [
+  "update a document by replacing it with new data based on its id",
+  "can I upsert a record to avoid duplicates?",
+  "my attempt to update a document resulted in a duplicate entry",
+  "want to overwrite an existing document with fresh content",
+  "upsert document with field 'id' value 'abc' in the 'users' index from migration script",
+]
+
+[[method]]
+name    = "index_commit"
+summary = "Flushes buffer"
+purposes = [
+  "commit the changes to the logs index now so the search sees them",
+  "how do I force the pending document additions to be committed?",
+  "force the index to commit the pending document writes for the products db",
+  "need to persist the current buffer of document changes",
+  "persist all buffered document additions for the orders index immediately",
+]
+
+[[method]]
+name    = "index_reload"
+summary = "Refreshes reader for search"
+purposes = [
+  "refresh the search reader to pick up new commits",
+  "can I make the search see the latest documents without restarting?",
+  "make the search index for the articles db reflect the newly committed documents",
+  "want the search index to show the most recent data",
+  "reload the index reader for 'catalog' db after every commit in script",
+]
+
+[[method]]
+name    = "doc_search"
+summary = "Ranked page + total"
+purposes = [
+  "find all documents in the tickets index where the status field is open",
+  "list the first 10 documents from the news index that have 'breaking' in the headline field",
+  "search the deployment index for documents where the state field is pending",
+  "find documents in the orders index with a delivered field set to false",
+  "list documents in the events index that have critical in the severity field",
+]
+
+[[method]]
+name    = "doc_count"
+summary = ""
+purposes = [
+  "count how many documents are in the 'users' database",
+  "can I get the total number of records matching a condition?",
+  "get the number of documents in the support index that have a status of closed",
+  "need to know the number of items in the index for reporting",
+  "retrieve the document count for 'products' index in nightly report",
+]

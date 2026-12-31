@@ -1,0 +1,19 @@
+/// How much memory the server keeps.
+namespace indexer
+
+/// glibc allows any thread to call these.
+pub shareable extern service Allocator {
+    @target(os: "linux") priv fn mallopt(what: i32, value: i32) -> i32 = "mallopt";
+}
+
+/// glibc's `M_ARENA_MAX`.
+priv const ARENAS: i32 = -8
+/// `M_MMAP_THRESHOLD`: what is larger goes back to the system as soon as it is free.
+priv const MMAP_FROM: i32 = -3
+priv const LARGE_BUFFER: i32 = 1_048_576
+
+/// By default glibc gives each thread its own pool of memory, and what is free in a pool stays there. With 32 workers that
+/// each take a large batch of documents now and then, the server kept hundreds of MB. To call before the first task starts.
+priv fn few_pools() needs { Allocator } {
+    if std.os.linux() { let _ = Allocator.mallopt(ARENAS, 2); let _ = Allocator.mallopt(MMAP_FROM, LARGE_BUFFER) }
+}

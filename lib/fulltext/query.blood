@@ -1,0 +1,113 @@
+/// What is asked, and what it weighs. The scores are BM25 as Tantivy counts them (MIT, see NOTICE): k1 1.2, b 0.75, lengths in
+/// the steps of `segments.length_of`, and documents that were deleted count until their segment is merged.
+namespace fulltext
+
+pub enum Query {
+    All,
+    Nothing,
+    /// The documents with a word. `counted`: more often is better.
+    Term { field: u32, word: Vec<u8>, counted: bool },
+    /// Words with their places, one after the other; `slop`: how far they may be moved in all.
+    Phrase { field: u32, words: Vec<(u32, Vec<u8>)>, slop: u32 },
+    /// Words that `distance` letters make into `text`: added, left out, or another. `prefix`: words that begin like that,
+    /// and two letters that changed places are one step.
+    Fuzzy { field: u32, text: str, distance: u8, prefix: bool },
+    /// Words that a regular expression fits as a whole.
+    Pattern { field: u32, pattern: str },
+    Prefix { field: u32, text: str },
+    /// Values from `low` to `high`, both included, as `segments.Value.order` counts them.
+    Range { field: u32, low: u64, high: u64 },
+    Bool { must: Vec<Query>, should: Vec<Query>, must_not: Vec<Query> },
+    /// Of the one query in it, the scores times `by`.
+    Boost { query: Vec<Query>, by: f32 },
+}
+
+/// The question cannot be answered. `unreadable`: it is no question at all, such as a pattern that is not one.
+pub struct Refused { pub text: str, pub unreadable: bool = false }
+
+priv const K1: f32 = 1.2
+priv const B: f32 = 0.75
+
+/// What the scores depend on, over all segments.
+pub struct Totals { priv docs: u64, priv tokens: Vec<u64> }
+
+/// A query with its weights.
+priv enum Plan {
+    Nothing,
+    All { score: f32 },
+    Term { field: u64, word: Vec<u8>, weight: f32, counted: bool },
+    Phrase { field: u64, words: Vec<(u32, Vec<u8>)>, slop: u32, weight: f32 },
+    Look { field: u64, by: Finder, score: f32 },
+    Range { field: u64, low: u64, high: u64, score: f32 },
+    Bool { must: Vec<Plan>, should: Vec<Plan>, must_not: Vec<Plan> },
+}
+
+/// For each field, for each code of a length, what the length does to the score. Empty for a field that is not asked about.
+priv struct Norms { priv of: Vec<Vec<f32>> }
+
+priv fn idf(with: u64, docs: u64) -> f32 {
+    let x = (docs.to_f32() - with.to_f32() + 0.5) / (with.to_f32() + 0.5)
+    std.f32.ln(1.0 + x)
+}
+
+priv fn need_norms(mut n: Norms, field: u64, t: Totals) {
+    if !n.of[field].is_empty() { return () }
+    let mean = if t.docs == 0 { 0.0 } else { t.tokens[field].to_f32() / t.docs.to_f32() }
+    n.of[field] = [K1 * (1.0 - B + B * segments.length_of(c.to_u8()).to_f32() / mean) for c in 0..256]
+}
+
+/// `frequency`: how many documents have a word.
+priv fn plan(q: Query, boost: f32, schema: Vec<segments.Field>, t: Totals, mut n: Norms, frequency: (u32, [u8]) -> u64) -> Plan fails { Refused } {
+    match q {
+        .All => .All { score: boost },
+        .Nothing => .Nothing,
+        .Term { field, word, counted } => {
+            let f = schema[field.to_u64()]
+            // A number that is only in a column is found there.
+            if !f.indexed && f.fast && !counted && f.kind.is_number() && word.len() == 8 {
+                let n = std.bytes.load_u64_be(word.view_of(), 0)
+                return .Range { field: field.to_u64(), low: n, high: n, score: boost }
+            }
+            indexed(schema, field)?
+            need_norms(mut n, field.to_u64(), t)
+            .Term { field: field.to_u64(), word: word.clone(), weight: idf(frequency(field, word.view_of()), t.docs) * (1.0 + K1) * boost, counted }
+        },
+        .Phrase { field, words: all, slop } => {
+            indexed(schema, field)?
+            let name = schema[field.to_u64()].name
+            if !schema[field.to_u64()].places { fail Refused { text: "Applying phrase queries on field '$name', which does not have positions indexed" } }
+            need_norms(mut n, field.to_u64(), t)
+            let sum: f32 = 0.0
+            for (_, w) in all { sum += idf(frequency(field, w.view_of()), t.docs) }
+            .Phrase { field: field.to_u64(), words: all.clone(), slop, weight: sum * (1.0 + K1) * boost }
+        },
+        .Fuzzy { field, text, distance, prefix } => {
+            if !schema[field.to_u64()].indexed { return .Nothing }
+            if distance > 2 { fail Refused { text: "An invalid argument was passed: 'Levenshtein distance of $distance is not allowed. Choose a value less than 3'" } }
+            .Look { field: field.to_u64(), by: fuzzy_finder(text, distance, prefix), score: boost }
+        },
+        .Pattern { field, pattern } => { let by = pattern_finder(pattern)?; if !schema[field.to_u64()].indexed { return .Nothing }; .Look { field: field.to_u64(), by, score: boost } },
+        .Prefix { field, text } => { if !schema[field.to_u64()].indexed { return .Nothing }; .Look { field: field.to_u64(), by: .Prefix { text: std.bytes.of_str(text) }, score: boost } },
+        .Range { field, low, high } => {
+            let f = schema[field.to_u64()]
+            if low > high || (!f.fast && !f.indexed) { .Nothing } else { .Range { field: field.to_u64(), low, high, score: boost } }
+        },
+        .Bool { must, should, must_not } => .Bool {
+            must: plans(must, boost, schema, t, mut n, frequency)?,
+            should: plans(should, boost, schema, t, mut n, frequency)?,
+            must_not: plans(must_not, boost, schema, t, mut n, frequency)?,
+        },
+        .Boost { query, by } => if query.is_empty() { .Nothing } else { plan(query[0], boost * by, schema, t, mut n, frequency)? },
+    }
+}
+
+priv fn plans(all: Vec<Query>, boost: f32, schema: Vec<segments.Field>, t: Totals, mut n: Norms, frequency: (u32, [u8]) -> u64) -> Vec<Plan> fails { Refused } {
+    let out: Vec<Plan> = []
+    for q in all { out.push(plan(q, boost, schema, t, mut n, frequency)?) }
+    out
+}
+
+priv fn indexed(schema: Vec<segments.Field>, field: u32) fails { Refused } {
+    let f = schema[field.to_u64()]
+    if !f.indexed { fail Refused { text: "Schema error: 'Field \"${f.name}\" is not indexed.'" } }
+}

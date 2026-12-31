@@ -1,0 +1,12 @@
+# hero_indexer.db — database creation and metadata types
+
+DbCreateReq = {
+  db:     str              # normalized before use
+  fields: [SchemaFieldDef] # immutable; []=no fields
+}
+
+DbInfo = {
+  db:         str # normalized name
+  doc_count:  u64 # committed; 0=empty
+  size_bytes: u64 # bytes on disk
+}

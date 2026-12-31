@@ -1,0 +1,128 @@
+/// 100,000 documents of 70 words, a commit after each 1,000. In kv a word has one value for each commit, with the documents,
+/// how often, and where; a search reads them all and keeps the best ten. That is the least an index on kv can do, and it does
+/// not count what our side does besides: scores, the length of each document, and checks.
+///     blood build on_kv.main -o target/on_kv && taskset -c 8 target/on_kv
+namespace on_kv
+
+priv const DOCS: u64 = 100_000
+priv const STEP: u64 = 1000
+
+/// Number n about 1/n of the time, of 50,000.
+priv fn word(i: u64, j: u64) -> u32 {
+    let r = (std.hash.mix64(i * 1000 + j) >> 11).to_f64() / 9007199254740992.0
+    std.f64.exp(r * std.f64.ln(50_000.0)).to_u32()
+}
+
+priv fn text(i: u64) -> str { let s = ""; for j in 0..70 { s.push("w${word(i, j)} ") }; s }
+
+priv fn put_var(mut o: Vec<u8>, n: u32) { let x = n; while x > 127 { o.push(((x & 127) | 128).to_u8()); x >>= 7 }; o.push(x.to_u8()) }
+
+priv fn ms(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1_000_000 }
+priv fn us(from: u64, n: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000 / n }
+priv fn size(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { let n: u64 = 0; for e in std.sys.Fs.list(dir)? { n += std.sys.Fs.stat("$dir/${e.name}")?.len }; n / 1_000_000 }
+
+priv fn key(w: u32, batch: u64) -> Vec<u8> { let k: Vec<u8> = []; k.push_u32_be(w); k.push_u32_be(batch.to_u32()); k }
+
+priv fn in_kv(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { kv.Error, std.sys.IoError } {
+    let db = kv.KvDb.open_with(dir, kv.Config {})?
+    defer kv.KvDb.close_quiet(move db)
+    let writing: u64 = 0
+    for b in 0..DOCS / STEP {
+        let lists: Map<u32, (u32, Vec<u8>)> = Map.new()
+        for i in b * STEP..(b + 1) * STEP {
+            let at: Map<u32, Vec<u32>> = Map.new()
+            for j in 0u64..70 { let w = word(i, j); let v = at.remove(w) ?? []; v.push(j.to_u32()); let _ = at.insert(w, v) }
+            for (w, places) in at.entries() {
+                let (last, list) = lists.remove(w) ?? ((b * STEP).to_u32(), [])
+                put_var(mut list, i.to_u32() - last)
+                put_var(mut list, places.len().to_u32())
+                let before: u32 = 0
+                for p in places { put_var(mut list, p - before); before = p }
+                let _ = lists.insert(w, (i.to_u32(), list))
+            }
+        }
+        let batch = kv.WriteBatch.new()
+        for (w, l) in lists.entries() { batch.put(key(w, b).view_of(), l.1.view_of()) }
+        let start = std.sys.Clock.now()
+        db.write_batch(batch)?
+        writing += std.sys.Clock.now() - start
+    }
+    std.sys.Stdio.eprintln("kv: writing, without making the lists, ${writing / 1_000_000} ms")
+    let start = std.sys.Clock.now()
+    db.flush()?
+    db.compact()?
+    std.sys.Stdio.eprintln("kv: compacting ${ms(start)} ms, ${size(dir)?} MB")
+    for (name, from) in [("frequent", 1u32), ("rare", 20000u32)] {
+        let start = std.sys.Clock.now()
+        let found: u64 = 0
+        for k in 0u32..20 {
+            let best: u32 = 0
+            let p: Vec<u8> = []
+            p.push_u32_be(from + k)
+            let _ = db.scan_prefix_each(p.view_of(), { _, v =>
+                let at: u64 = 0
+                while at < v.len {
+                    let _ = take(v, mut at)
+                    let n = take(v, mut at)
+                    for _ in 0..n { let _ = take(v, mut at) }
+                    if n > best { best = n }
+                    found += 1
+                }
+            })?
+        }
+        std.sys.Stdio.eprintln("kv: $name word ${us(start, 20)} us, ${found / 20} documents")
+    }
+}
+
+@inline
+priv fn take(v: [u8], mut at: u64) -> u32 {
+    let (n, shift): (u32, u32) = (0, 0)
+    while v[at] > 127 { n |= (v[at] & 127).to_u32() << shift; shift += 7; at += 1 }
+    n |= v[at].to_u32() << shift
+    at += 1
+    n
+}
+
+priv fn in_segments(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { segments.Broken, fulltext.Refused, std.sys.IoError } {
+    let x = fulltext.Index.create(dir, [segments.Field { name: "body", kind: .Text, cutter: .Whitespace, places: true, indexed: true }], fulltext.Settings { settle_ms: 0 })?
+    defer fulltext.Index.close(move x)
+    let start = std.sys.Clock.now()
+    for b in 0..DOCS / STEP {
+        let _ = x.add([segments.Doc { values: [(0, .Text { text: text(i) })] } for i in b * STEP..(b + 1) * STEP])?
+        let _ = x.commit(1)?
+    }
+    std.sys.Stdio.eprintln("segments: adding ${ms(start)} ms")
+    let start = std.sys.Clock.now()
+    while x.merge(1000)? { }
+    std.sys.Stdio.eprintln("segments: merging ${ms(start)} ms, ${size(dir)?} MB")
+    for (name, from) in [("frequent", 1u32), ("rare", 20000u32)] {
+        let start = std.sys.Clock.now()
+        let found: u64 = 0
+        for k in 0u32..20 { found += x.search(.Term { field: 0, word: std.bytes.of_str("w${from + k}"), counted: true }, 0, 10, .None)?.total }
+        std.sys.Stdio.eprintln("segments: $name word ${us(start, 20)} us, ${found / 20} documents")
+    }
+}
+
+priv fn forget(dir: str) needs { std.sys.Fs, std.sys.Stdio } { if std.sys.Fs.exists(dir) ?? false { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("$dir: $kind") } } }
+
+/// One kind of fault for both.
+priv fn stored(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { segments.Broken } {
+    in_kv(dir) catch {
+        std.sys.IoError { kind, .. } => fail segments.Broken { text: "kv: $kind" },
+        _ => fail segments.Broken { text: "kv failed" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = ("target/test_on_kv", "target/test_on_segments")
+        for d in [a.clone(), b.clone()] { forget(d) }
+        let code: u8 = try { std.sys.Fs.make_dir_all(a)?; stored(a)?; in_segments(b)?; 0 } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$kind"); 1 },
+            segments.Broken { text } => { std.sys.Stdio.eprintln(text); 1 },
+            fulltext.Refused { text, .. } => { std.sys.Stdio.eprintln(text); 1 },
+        }
+        for d in [a.clone(), b.clone()] { forget(d) }
+        code
+    }
+}

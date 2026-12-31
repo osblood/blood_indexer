@@ -1,0 +1,93 @@
+/// One number for each document, or none: to sort by, and for ranges. A number is kept as its distance from the least one,
+/// in as many bits as the largest distance needs.
+namespace segments
+
+@derive(Copy)
+pub struct Column {
+    /// Is there a column.
+    pub there: bool = false
+    priv least: u64 = 0
+    priv bits: u32 = 0
+    priv at: u64 = 0
+    /// One bit for each document that has a value; 0 when all have one.
+    priv present: u64 = 0
+}
+
+/// More bits than this do not come out of one read of eight bytes.
+priv const MOST_BITS: u32 = 56
+
+/// `values`: for each document its number and whether it has one.
+@overflow(wrap)
+pub fn Column.write(values: [u64], present: [u64], docs: u32, start: u64, mut out: Vec<u8>) -> Column {
+    let base = start - out.len()
+    let n = docs.to_u64()
+    let c = Column { there: true }
+    let (least, most, count): (u64, u64, u64) = (0xffffffffffffffff, 0, 0)
+    for i in 0..n { if has_bit(present, i) { let v = values[i]; count += 1; if v < least { least = v }; if v > most { most = v } } }
+    if count == 0 { least = 0; most = 0 }
+    if count < n { c.present = base + out.len(); for w in 0..(n + 63) / 64 { out.push_u64_le(present[w]) } }
+    c.least = least
+    c.bits = 64 - (most - least).leading_zeros().to_u32()
+    if c.bits > MOST_BITS { c.bits = 64 }
+    c.at = base + out.len()
+    if c.bits == 0 { return c }
+    let (room, used): (u64, u32) = (0, 0)
+    for i in 0..n {
+        let v = if has_bit(present, i) { values[i] - least } else { 0 }
+        if c.bits == 64 { out.push_u64_le(v); continue }
+        room |= v << used
+        let taken = 64 - used
+        used += c.bits
+        if used >= 64 {
+            out.push_u64_le(room)
+            used -= 64
+            room = if used > 0 { v >> taken } else { 0 }
+        }
+    }
+    out.push_u64_le(room)
+    // A read of eight bytes at the last number stays inside.
+    out.push_u64_le(0)
+    c
+}
+
+@inline
+priv fn has_bit(b: [u64], i: u64) -> bool { (b[i >> 6] >> (i & 63)) & 1 == 1 }
+
+@inline
+pub fn Column.has(c: Column, d: [u8], doc: u32) -> bool { c.present == 0 || (d[c.present + (doc >> 3).to_u64()] >> (doc & 7).to_u8()) & 1 == 1 }
+
+/// The number of a document that has one.
+@inline
+@overflow(wrap)
+pub fn Column.value(c: Column, d: [u8], doc: u32) -> u64 {
+    if c.bits == 0 { return c.least }
+    let i = doc.to_u64()
+    if c.bits == 64 { return c.least + std.bytes.load_u64_le(d, c.at + i * 8) }
+    let bit = i * c.bits.to_u64()
+    c.least + ((std.bytes.load_u64_le(d, c.at + (bit >> 3)) >> (bit & 7)) & ((1u64 << c.bits) - 1))
+}
+
+/// Sets the bit of each document with a number from `low` to `high`, both included.
+pub fn Column.between(c: Column, d: [u8], docs: u32, low: u64, high: u64, mut bits: Vec<u64>) {
+    for doc in 0..docs {
+        if c.has(d, doc) { let v = c.value(d, doc); if v >= low && v <= high { bits[(doc >> 6).to_u64()] |= 1u64 << (doc & 63) } }
+    }
+}
+
+test "a column gives back each number" {
+    for spread in [1u64, 2, 1000, 1 << 40, 1 << 60] {
+        let n: u64 = 300
+        let values: Vec<u64> = [500 + std.hash.mix64(i) % spread for i in 0..n]
+        let present: Vec<u64> = std.Vec.filled(5, 0u64)
+        for i in 0..n { if i % 7 != 3 { present[i >> 6] |= 1u64 << (i & 63) } }
+        let out: Vec<u8> = [1, 2, 3]
+        let c = Column.write(values.view_of(), present.view_of(), n.to_u32(), 103, mut out)
+        // Written at 103 with three bytes before it: the file begins 100 before `out`.
+        let file: Vec<u8> = std.Vec.filled(100, 0u8)
+        file.append_copy(out)
+        for i in 0..n {
+            assert c.has(file.view_of(), i.to_u32()) == (i % 7 != 3)
+            if i % 7 != 3 { assert c.value(file.view_of(), i.to_u32()) == values[i] }
+        }
+    }
+}

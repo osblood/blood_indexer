@@ -1,0 +1,2 @@
+/// Text into words, for a search index: tokenizers, and the English stemmer of Snowball.
+Package { name: "words" }

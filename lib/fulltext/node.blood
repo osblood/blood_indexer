@@ -1,0 +1,360 @@
+/// A plan on one segment: something that walks through the documents that fit, in order, and says what each is worth.
+///
+/// How the clauses of a `Bool` work together, and what a clause that fits every document does to the score, follows Tantivy
+/// (`boolean_weight.rs`): a caller sees it in the scores.
+namespace fulltext
+
+priv enum Shape {
+    Nothing,
+    /// All documents, each worth `score`.
+    Every,
+    Term,
+    /// The documents in `bits`, each worth `score`.
+    Bits,
+    Phrase,
+    /// In all `kids`.
+    And,
+    /// In one of `kids` or more.
+    Or,
+    /// In the one kid; `others` add to the score where they fit.
+    With,
+    /// In the one kid and in none of `others`.
+    Without,
+}
+
+/// A word, and what is needed to say what it is worth in a document.
+priv struct Word {
+    priv c: segments.Cursor
+    priv weight: f32
+    priv counted: bool
+    priv field: u64
+    priv lengths: u64
+    priv length: u8
+    /// No document can be worth more than this.
+    priv most: f32
+    /// For a list without blocks, the same; with them, the block that was looked at last, its last document and its best.
+    priv block: u64
+    priv block_last: u32
+    priv block_most: f32
+}
+
+priv struct Words {
+    priv all: Vec<Word>
+    priv places: Vec<segments.Places>
+    /// What comes on top of the place of each word, so that in a phrase all are the same.
+    priv shifts: Vec<u32>
+    priv slop: u32
+    priv weight: f32
+    priv count: u32
+    priv left: Vec<u32>
+    priv right: Vec<u32>
+    priv slops: Vec<u32>
+    priv next: Vec<u32>
+    priv next_slops: Vec<u32>
+}
+
+priv struct Node {
+    priv shape: Shape
+    /// Where it stands; `NO_DOC` at the end.
+    priv doc: u32 = segments.NO_DOC
+    priv docs: u32 = 0
+    priv score: f32 = 0.0
+    priv word: Vec<Word> = []
+    priv bits: Vec<u64> = []
+    priv phrase: Vec<Words> = []
+    priv kids: Vec<Node> = []
+    priv others: Vec<Node> = []
+}
+
+priv const NO_DOC: u32 = segments.NO_DOC
+
+// ---- making
+
+priv fn nothing() -> Node { Node { shape: .Nothing } }
+priv fn every(docs: u32, score: f32) -> Node { if docs == 0 { nothing() } else { Node { shape: .Every, doc: 0, docs, score } } }
+priv fn bits_node(move bits: Vec<u64>, docs: u32, score: f32) -> Node {
+    let n = Node { shape: .Bits, docs, score, bits: move bits }
+    n.doc = next_bit(n.bits, 0)
+    if n.doc == NO_DOC { nothing() } else { n }
+}
+
+/// The first document from `from` on whose bit is set.
+priv fn next_bit(bits: Vec<u64>, from: u32) -> u32 {
+    let i = (from >> 6).to_u64()
+    if i >= bits.len() { return NO_DOC }
+    let w = bits[i] >> (from & 63)
+    if w != 0 { return from + w.trailing_zeros().to_u32() }
+    i += 1
+    while i < bits.len() { if bits[i] != 0 { return (i * 64 + bits[i].trailing_zeros()).to_u32() }; i += 1 }
+    NO_DOC
+}
+
+priv fn node_of(p: Plan, s: segments.Segment, norms: Norms) -> Node {
+    match p {
+        .Nothing => nothing(),
+        .All { score } => every(s.docs, score),
+        .Term { field, word, weight, counted } => {
+            let Some(l) = s.find(field.to_u32(), word.view_of()) else { return nothing() }
+            let w = word_of(l, s, field, weight, counted)
+            set_most(mut w, s.data(), norms)
+            let n = Node { shape: .Term, doc: w.c.doc, docs: s.docs }
+            n.word.push(move w)
+            n
+        },
+        .Phrase { field, words: all, slop, weight } => phrase_of(s, field, all, slop, weight),
+        .Look { field, by, score } => {
+            let bits: Vec<u64> = std.Vec.filled(segments.words_for(s.docs), 0u64)
+            let (f, d) = (s.fields[field], s.data())
+            if f.words.blocks > 0 { find_words(f.words, d, by) { l => mark_list(l, d, f.places, mut bits) } }
+            bits_node(move bits, s.docs, score)
+        },
+        .Range { field, low, high, score } => {
+            let bits: Vec<u64> = std.Vec.filled(segments.words_for(s.docs), 0u64)
+            let (f, d) = (s.fields[field], s.data())
+            if f.column.there { f.column.between(d, s.docs, low, high, mut bits) } else { mark_range(f, d, low, high, mut bits) }
+            bits_node(move bits, s.docs, score)
+        },
+        .Bool { must, should, must_not } =>
+            bool_node([node_of(x, s, norms) for x in must], [node_of(x, s, norms) for x in should], [node_of(x, s, norms) for x in must_not], s.docs),
+    }
+}
+
+/// The documents with a number from `low` to `high`, from the dictionary.
+priv fn mark_range(f: segments.FieldPlan, d: [u8], low: u64, high: u64, mut bits: Vec<u64>) {
+    let (from, to): (Vec<u8>, Vec<u8>) = ([], [])
+    from.push_u64_be(low)
+    to.push_u64_be(high)
+    let w = f.words.words()
+    if !w.seek(d, from.view_of()) { return () }
+    while !(std.bytes.cmp(w.word.view_of(), to.view_of()) is .Greater) { mark_list(w.list, d, f.places, mut bits); if !w.next(d) { return () } }
+}
+
+priv fn mark_list(l: segments.List, d: [u8], places: bool, mut bits: Vec<u64>) {
+    let c = l.cursor(d, places)
+    mark_cursor(mut c, d, mut bits)
+}
+
+/// Sets the bits of all documents from where it stands; it is at the end after that.
+priv fn mark_cursor(mut c: segments.Cursor, d: [u8], mut bits: Vec<u64>) {
+    while c.doc != NO_DOC {
+        for i in c.i..c.size { let x = c.docs[i]; bits[(x >> 6).to_u64()] |= 1u64 << (x & 63) }
+        c.turn(d)
+    }
+}
+
+/// A clause that takes every document and adds 1.0 is not counted among the others.
+priv fn is_all(n: Node) -> bool { n.shape is .Every && n.score == 1.0 }
+
+/// Takes out the clauses that fit every document; gives how many those were.
+priv fn take_all(mut nodes: Vec<Node>) -> u64 {
+    let before = nodes.len()
+    nodes.retain({ n => !is_all(n) })
+    before - nodes.len()
+}
+
+priv fn bool_node(move must: Vec<Node>, move should: Vec<Node>, move must_not: Vec<Node>, docs: u32) -> Node {
+    let clauses = must.len() + should.len() + must_not.len()
+    if clauses == 0 { return nothing() }
+    if clauses == 1 {
+        if must.len() == 1 { return must.pop() ?? nothing() }
+        if should.len() == 1 { return should.pop() ?? nothing() }
+        return nothing()
+    }
+    // One of the clauses of `should` has to fit when nothing else must.
+    let needs_one = must.is_empty()
+    if needs_one && should.len() == 1 { must = move should; should = [] }
+    let all_must = take_all(mut must)
+    let all_should = take_all(mut should)
+    if take_all(mut must_not) > 0 { return nothing() }
+    for n in must { if n.shape is .Nothing { return nothing() } }
+    should.retain({ n => !(n.shape is .Nothing) })
+    must_not.retain({ n => !(n.shape is .Nothing) })
+    let base = if !must.is_empty() {
+        let m = and_node(move must)
+        if should.is_empty() { m } else { with_node(move m, move should) }
+    } else if all_must > 0 || all_should > 0 {
+        if should.is_empty() { every(docs, 1.0) } else { with_node(every(docs, 1.0), move should) }
+    } else if should.is_empty() { nothing() } else { or_node(move should) }
+    if must_not.is_empty() || base.shape is .Nothing { return base }
+    let n = Node { shape: .Without, docs, others: move must_not }
+    n.kids.push(move base)
+    n.doc = n.kids[0].doc
+    n
+}
+
+priv fn with_node(move base: Node, move others: Vec<Node>) -> Node {
+    let n = Node { shape: .With, doc: base.doc, docs: base.docs, others: move others }
+    n.kids.push(move base)
+    n
+}
+
+priv fn or_node(move kids: Vec<Node>) -> Node {
+    if kids.len() == 1 { return kids.pop() ?? nothing() }
+    let n = Node { shape: .Or, kids: move kids }
+    n.doc = least_doc(n.kids)
+    n
+}
+
+priv fn least_doc(kids: Vec<Node>) -> u32 { let d = NO_DOC; for k in kids { if k.doc < d { d = k.doc } }; d }
+
+priv fn and_node(move kids: Vec<Node>) -> Node {
+    if kids.len() == 1 { return kids.pop() ?? nothing() }
+    // The shortest leads.
+    let order: Vec<(u64, u64)> = [(cost(kids[i]), i) for i in 0..kids.len()]
+    order.sort()
+    let n = Node { shape: .And }
+    let taken: Vec<Option<Node>> = []
+    for k in move kids { taken.push(.Some(move k)) }
+    for (_, i) in order { let k: Option<Node> = .None; std.mem.swap(mut k, mut taken[i]); if k is .Some(_) { n.kids.push(k ?? nothing()) } }
+    n
+}
+
+/// About how many documents it walks through.
+priv fn cost(n: Node) -> u64 {
+    match n.shape {
+        .Nothing => 0,
+        .Every => n.docs.to_u64(),
+        .Term => n.word[0].c.list.df.to_u64(),
+        .Bits => segments.count_bits(n.bits),
+        .Phrase => { let least: u64 = 0xffffffff; for w in n.phrase[0].all { if w.c.list.df.to_u64() < least { least = w.c.list.df.to_u64() } }; least },
+        .And | .With | .Without => cost(n.kids[0]),
+        .Or => { let all: u64 = 0; for k in n.kids { all += cost(k) }; all },
+    }
+}
+
+// ---- walking. `d` is the file of the segment
+
+/// Before the first use: puts a node that needs its parts for that on its first document.
+priv fn start(mut n: Node, d: [u8]) {
+    for k in mut n.kids { start(mut k, d) }
+    for k in mut n.others { start(mut k, d) }
+    match n.shape {
+        .And => align(mut n, d),
+        .Or => n.doc = least_doc(n.kids),
+        .With => n.doc = n.kids[0].doc,
+        .Without => pass_over(mut n, d),
+        .Phrase => { let doc = align_words(mut n.phrase[0].all, d); n.doc = fit_phrase(mut n.phrase[0], d, doc) },
+        _ => (),
+    }
+}
+
+/// The next document.
+priv fn next(mut n: Node, d: [u8]) -> u32 {
+    if n.doc == NO_DOC { return NO_DOC }
+    match n.shape {
+        .Nothing => (),
+        .Every => n.doc = if n.doc + 1 < n.docs { n.doc + 1 } else { NO_DOC },
+        .Term => n.doc = n.word[0].c.next(d),
+        .Bits => n.doc = next_bit(n.bits, n.doc + 1),
+        .Phrase => { let _ = n.phrase[0].all[0].c.next(d); let doc = align_words(mut n.phrase[0].all, d); n.doc = fit_phrase(mut n.phrase[0], d, doc) },
+        .And => { let _ = next(mut n.kids[0], d); align(mut n, d) },
+        .Or => {
+            let (at, least) = (n.doc, NO_DOC)
+            for k in mut n.kids { let x = if k.doc == at { next(mut k, d) } else { k.doc }; if x < least { least = x } }
+            n.doc = least
+        },
+        .With => n.doc = next(mut n.kids[0], d),
+        .Without => { let _ = next(mut n.kids[0], d); pass_over(mut n, d) },
+    }
+    n.doc
+}
+
+/// The first document that is not before `to`.
+priv fn seek(mut n: Node, d: [u8], to: u32) -> u32 {
+    if n.doc >= to { return n.doc }
+    match n.shape {
+        .Nothing => (),
+        .Every => n.doc = if to < n.docs { to } else { NO_DOC },
+        .Term => n.doc = n.word[0].c.seek(d, to),
+        .Bits => n.doc = next_bit(n.bits, to),
+        .Phrase => { let _ = n.phrase[0].all[0].c.seek(d, to); let doc = align_words(mut n.phrase[0].all, d); n.doc = fit_phrase(mut n.phrase[0], d, doc) },
+        .And => { let _ = seek(mut n.kids[0], d, to); align(mut n, d) },
+        .Or => { let least = NO_DOC; for k in mut n.kids { let x = seek(mut k, d, to); if x < least { least = x } }; n.doc = least },
+        .With => n.doc = seek(mut n.kids[0], d, to),
+        .Without => { let _ = seek(mut n.kids[0], d, to); pass_over(mut n, d) },
+    }
+    n.doc
+}
+
+/// From where the first kid stands to the first document that all have.
+priv fn align(mut n: Node, d: [u8]) {
+    let doc = n.kids[0].doc
+    let i: u64 = 1
+    while i < n.kids.len() && doc != NO_DOC {
+        let x = seek(mut n.kids[i], d, doc)
+        if x == doc { i += 1; continue }
+        doc = seek(mut n.kids[0], d, x)
+        i = 1
+    }
+    n.doc = doc
+}
+
+priv fn pass_over(mut n: Node, d: [u8]) {
+    let doc = n.kids[0].doc
+    while doc != NO_DOC {
+        let out = false
+        for k in mut n.others { if seek(mut k, d, doc) == doc { out = true; break } }
+        if !out { break }
+        doc = next(mut n.kids[0], d)
+    }
+    n.doc = doc
+}
+
+/// What the document it stands on is worth.
+priv fn score(mut n: Node, d: [u8], norms: Norms) -> f32 {
+    match n.shape {
+        .Nothing => 0.0,
+        .Every | .Bits => n.score,
+        .Term => word_score(mut n.word[0], d, norms),
+        .Phrase => {
+            let w = n.phrase[0].all[0]
+            let c = n.phrase[0].count.to_f32()
+            n.phrase[0].weight * (c / (c + norms.of[w.field][length_code(w, d, n.doc)]))
+        },
+        .And => { let sum: f32 = 0.0; for k in mut n.kids { sum += score(mut k, d, norms) }; sum },
+        .Or => { let sum: f32 = 0.0; for k in mut n.kids { if k.doc == n.doc { sum += score(mut k, d, norms) } }; sum },
+        .With => {
+            let sum = score(mut n.kids[0], d, norms)
+            for k in mut n.others { if seek(mut k, d, n.doc) == n.doc { sum += score(mut k, d, norms) } }
+            sum
+        },
+        .Without => score(mut n.kids[0], d, norms),
+    }
+}
+
+/// How many documents fit that are `alive`; empty: all are.
+priv fn count(mut n: Node, d: [u8], alive: Vec<u64>) -> u64 {
+    match n.shape {
+        .Nothing => return 0,
+        .Every => return if alive.is_empty() { n.docs.to_u64() } else { segments.count_bits(alive) },
+        .Term => if alive.is_empty() { return n.word[0].c.list.df.to_u64() },
+        .With => return count(mut n.kids[0], d, alive),
+        _ => (),
+    }
+    if n.shape is .Or | .Bits | .Term {
+        let docs: u64 = if alive.is_empty() { widest(n) } else { alive.len() * 64 }
+        let bits: Vec<u64> = std.Vec.filled((docs + 63) / 64, 0u64)
+        mark(mut n, d, mut bits)
+        if !alive.is_empty() { for i in 0..bits.len() { bits[i] &= alive[i] } }
+        return segments.count_bits(bits)
+    }
+    let all: u64 = 0
+    while n.doc != NO_DOC { if alive.is_empty() || segments.is_set(alive, n.doc) { all += 1 }; let _ = next(mut n, d) }
+    all
+}
+
+priv fn widest(n: Node) -> u64 {
+    let most = n.docs.to_u64()
+    if n.bits.len() * 64 > most { most = n.bits.len() * 64 }
+    for k in n.kids { let x = widest(k); if x > most { most = x } }
+    most
+}
+
+priv fn mark(mut n: Node, d: [u8], mut bits: Vec<u64>) {
+    match n.shape {
+        .Term => mark_cursor(mut n.word[0].c, d, mut bits),
+        .Bits => for i in 0..n.bits.len() { bits[i] |= n.bits[i] },
+        .Or => for k in mut n.kids { mark(mut k, d, mut bits) },
+        _ => while n.doc != NO_DOC { bits[(n.doc >> 6).to_u64()] |= 1u64 << (n.doc & 63); let _ = next(mut n, d) },
+    }
+}

@@ -1,0 +1,121 @@
+/// The documents themselves, as they are given back: about 16 KB of them in each block, packed with LZ4.
+///
+/// ```text
+/// block   its size when it is unpacked, and then the bytes. Unpacked: for each document its size and itself
+/// index   for each block the number of its first document u32 and where it is u64, and one entry more for the end
+/// ```
+namespace segments
+
+priv const STORE_BLOCK: u64 = 16 * 1024
+
+@derive(Copy)
+pub struct Store { priv index: u64 = 0, priv blocks: u64 = 0 }
+
+/// Blocks as they are made; `body` is what is not written yet, and `written` what is before it in the file.
+pub struct StoreOut {
+    priv body: Vec<u8>
+    priv written: u64
+    priv open: Vec<u8>
+    priv one: Vec<u8>
+    priv docs: u32
+    priv index: Vec<(u32, u64)>
+    priv first: u32
+    priv scratch: lz4.CompressScratch
+}
+
+pub fn StoreOut.new() -> StoreOut { StoreOut { body: [], written: 0, open: [], one: [], docs: 0, index: [], first: 0, scratch: lz4.CompressScratch.new() } }
+
+pub fn StoreOut.add(mut s: StoreOut, doc: Doc, schema: Vec<Field>) {
+    s.one.clear()
+    put_doc(doc, schema, mut s.one)
+    put_var(mut s.open, s.one.len())
+    s.open.append_copy(s.one)
+    s.docs += 1
+    if s.open.len() >= STORE_BLOCK { s.close_block() }
+}
+
+/// The next document, as bytes from another store.
+pub fn StoreOut.add_bytes(mut s: StoreOut, doc: [u8]) {
+    put_var(mut s.open, doc.len)
+    s.open.push_bytes(doc)
+    s.docs += 1
+    if s.open.len() >= STORE_BLOCK { s.close_block() }
+}
+
+/// A whole block of another store with `docs` documents, still packed.
+pub fn StoreOut.add_block(mut s: StoreOut, block: [u8], docs: u32) {
+    s.close_block()
+    s.index.push((s.docs, s.written + s.body.len()))
+    s.body.push_bytes(block)
+    s.docs += docs
+    s.first = s.docs
+}
+
+pub fn StoreOut.close_block(mut s: StoreOut) {
+    if s.open.is_empty() { return () }
+    s.index.push((s.first, s.written + s.body.len()))
+    put_var(mut s.body, s.open.len())
+    // The room is always enough: it is asked for.
+    let _: u64 = lz4.compress_block_into(s.open.view_of(), mut s.scratch, mut s.body) catch { _ => 0 }
+    s.open.clear()
+    s.first = s.docs
+}
+
+/// The index; `shift` is where in the file the first block is, `at` where the index goes.
+pub fn StoreOut.write_index(s: StoreOut, shift: u64, at: u64, mut out: Vec<u8>) -> Store {
+    for (doc, from) in s.index { out.push_u32_le(doc); out.push_u64_le(from + shift) }
+    out.push_u32_le(s.docs)
+    out.push_u64_le(s.written + s.body.len() + shift)
+    Store { index: at, blocks: s.index.len() }
+}
+
+@inline
+pub fn Store.first(s: Store, d: [u8], block: u64) -> u32 { std.bytes.load_u32_le(d, s.index + block * 12) }
+@inline
+pub fn Store.from(s: Store, d: [u8], block: u64) -> u64 { std.bytes.load_u64_le(d, s.index + block * 12 + 4) }
+
+/// A block that is unpacked, and which one.
+pub struct Page { priv block: u64, priv first: u32, priv bytes: Vec<u8>, priv at: u64, priv doc: u32 }
+
+pub fn Page.new() -> Page { Page { block: 0xffffffffffffffff, first: 0, bytes: [], at: 0, doc: 0 } }
+
+pub fn Store.open(s: Store, d: [u8], block: u64, mut page: Page) {
+    let at = s.from(d, block)
+    let size = take_var(d, mut at)
+    page.bytes.clear()
+    page.block = block
+    page.first = s.first(d, block)
+    let good = (try lz4.decompress_block_into(d[at..s.from(d, block + 1)], size, mut page.bytes)) is .Ok(_)
+    if !good {
+        // The disk gave back something else: documents without values, and not the end of the program.
+        page.bytes.clear()
+        for _ in page.first..s.first(d, block + 1) { page.bytes.push(1); page.bytes.push(0) }
+    }
+    page.at = 0
+    page.doc = page.first
+}
+
+/// The next document of a page, as bytes.
+pub fn Page.next(mut p: Page) -> [u8] from { p } {
+    let at = p.at
+    let n = take_var(p.bytes.view_of(), mut at)
+    p.at = at + n
+    p.doc += 1
+    p.bytes.view_of()[at..at + n]
+}
+
+/// Goes to a document; its bytes are at the place in the answer, in `page.bytes`.
+pub fn Store.find(s: Store, d: [u8], doc: u32, mut page: Page) -> (u64, u64) {
+    let (low, high): (u64, u64) = (0, s.blocks)
+    while high - low > 1 { let mid = (low + high) / 2; if s.first(d, mid) <= doc { low = mid } else { high = mid } }
+    if page.block != low { s.open(d, low, mut page) }
+    if page.doc > doc { page.at = 0; page.doc = page.first }
+    while true {
+        let at = page.at
+        let n = take_var(page.bytes.view_of(), mut at)
+        if page.doc == doc { return (at, at + n) }
+        page.at = at + n
+        page.doc += 1
+    }
+    (0, 0)
+}

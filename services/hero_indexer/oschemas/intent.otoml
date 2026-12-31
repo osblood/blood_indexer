@@ -1,0 +1,29 @@
+O:
+format  = "hero.intent/1"
+level   = "module"
+module  = "hero_indexer"
+summary = "OpenRPC JSON-RPC daemon and CLI for Tantivy-backed full-text search — db / docs / system domains over a Unix socket"
+source_hash = "sha256:f1a1a79af0689c1813025fcc1f3bfa40a73ca0fe90a8accad1f11117c0065d86"
+
+purposes = [
+  "Restart the hero_indexer service",
+  "Index my document collection",
+  "Drop the hero_indexer database named test",
+  "Find invoices in hero_indexer from last quarter",
+  "How many documents are in my search index",
+  "Is the hero_indexer service running",
+  "Which databases does hero_indexer manage",
+  "The hero_indexer index is missing recent articles",
+  "The indexer service keeps crashing",
+  "My hero_indexer schema has a broken field",
+  "Need to index my emails in hero_indexer",
+  "Store metadata in hero_indexer for my project files",
+  "How do I start using hero_indexer",
+  "Where is the hero_indexer manual",
+  "Monitor the hero_indexer index size",
+  "List all databases in hero_indexer",
+  "Add a field to hero_indexer schema for timestamps",
+  "Reindex hero_indexer after schema update",
+  "Create a daily hero_indexer database for logs",
+  "Back up the hero_indexer database named weekly",
+]

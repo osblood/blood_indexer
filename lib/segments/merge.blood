@@ -1,0 +1,156 @@
+/// Several segments become one, without the documents that are gone. The order of the documents stays.
+namespace segments
+
+/// Where the documents of a segment go: each by itself, or all of them `base` further.
+priv struct Moved { priv base: u32, priv each: Vec<u32> }
+
+/// Writes segments `ids` of folder `dir` as segment `id`. `alive`: for each of them a bit for each document that stays; empty
+/// when all stay. Gives the number of documents. `go_on` is asked now and then; when it says no, this fails and leaves nothing.
+pub fn merge(dir: str, ids: [u64], alive: [Vec<u64>], schema: Vec<Field>, id: u64, go_on: () -> bool) -> u32 needs { std.sys.Fs } fails { Broken } {
+    let from: Vec<Segment> = std.Vec.new_linear()
+    defer from.drain_with({ move s: Segment => Segment.close(move s) })
+    for i in ids { from.push_linear(Segment.open(dir, i, schema)?) }
+    let out = FileOut.open(segment_path(dir, id))?
+    let n = write_merged(from.view_linear(), alive, schema, mut out, go_on) catch { e => { FileOut.drop(move out); fail e } }
+    FileOut.close(move out)?
+    n
+}
+
+priv fn stopped() -> Broken { Broken { text: "the merge was stopped" } }
+
+priv fn write_merged(from: [Segment], alive: [Vec<u64>], schema: Vec<Field>, mut out: FileOut, go_on: () -> bool) -> u32 needs { std.sys.Fs } fails { Broken } {
+    let moved: Vec<Moved> = []
+    let docs: u32 = 0
+    for i in 0..from.len {
+        if alive[i].is_empty() { moved.push(Moved { base: docs, each: [] }); docs += from[i].docs; continue }
+        let each: Vec<u32> = std.Vec.filled(from[i].docs.to_u64(), NO_DOC)
+        let base = docs
+        for d in 0..from[i].docs { if is_set(alive[i], d) { each[d.to_u64()] = docs; docs += 1 } }
+        moved.push(Moved { base, each: move each })
+    }
+    let store = StoreOut.new()
+    for i in 0..from.len { copy_store(from[i], alive[i], mut store, mut out, go_on)? }
+    store.close_block()
+    out.put(store.body.view_of())?
+    store.written += store.body.len()
+    store.body.clear()
+    let plans: Vec<FieldPlan> = []
+    for f in 0..schema.len() {
+        let plan = FieldPlan {}
+        if schema[f].indexed { plan = merge_words(from, moved.view_of(), f, docs, mut out, go_on)? }
+        if schema[f].fast && schema[f].kind.is_number() { plan.column = merge_column(from, moved.view_of(), f, docs, mut out)? }
+        plans.push(plan)
+    }
+    let at = out.at()
+    let index = store.write_index(0, at, mut out.body)
+    put_plan(docs, plans.view_of(), index, mut out)?
+    docs
+}
+
+@inline
+priv fn new_number(m: Moved, doc: u32) -> u32 { if m.each.is_empty() { m.base + doc } else { m.each[doc.to_u64()] } }
+
+priv fn copy_store(s: Segment, alive: Vec<u64>, mut store: StoreOut, mut out: FileOut, go_on: () -> bool) needs { std.sys.Fs } fails { Broken } {
+    let d = s.data()
+    let page = Page.new()
+    // Blocks go over as they are, unless they are small: many small segments would leave many small blocks.
+    let whole = alive.is_empty() && s.store.blocks > 1
+    for b in 0..s.store.blocks {
+        let (first, end) = (s.store.first(d, b), s.store.first(d, b + 1))
+        if whole && b + 1 < s.store.blocks {
+            store.add_block(d[s.store.from(d, b)..s.store.from(d, b + 1)], end - first)
+        } else {
+            s.store.open(d, b, mut page)
+            for doc in first..end {
+                let bytes = page.next()
+                if alive.is_empty() || is_set(alive, doc) { store.add_bytes(bytes) }
+            }
+        }
+        if store.body.len() > 1 << 20 {
+            if !go_on() { fail stopped() }
+            out.put(store.body.view_of())?
+            store.written += store.body.len()
+            store.body.clear()
+        }
+    }
+}
+
+priv fn merge_words(from: [Segment], moved: [Moved], f: u64, docs: u32, mut out: FileOut, go_on: () -> bool) -> FieldPlan needs { std.sys.Fs } fails { Broken } {
+    let places = false
+    for s in from { if s.fields[f].places { places = true } }
+    let plan = FieldPlan { indexed: true, places }
+    let lengths: Vec<u8> = std.Vec.filled(docs.to_u64(), 0u8)
+    for i in 0..from.len {
+        for doc in 0..from[i].docs {
+            let to = new_number(moved[i], doc)
+            if to != NO_DOC { lengths[to.to_u64()] = length_at(from[i].fields[f], from[i].data(), doc) }
+        }
+    }
+    let heads: Vec<Words> = [s.fields[f].words.words() for s in from]
+    let open: Vec<bool> = []
+    for i in 0..from.len { open.push(heads[i].next(from[i].data())) }
+    let (start, list, dictionary, room): (u64, ListOut, DictionaryOut, Vec<u32>) = (out.at(), ListOut.new(places), DictionaryOut.new(), [])
+    let word: Vec<u8> = []
+    while true {
+        let least = from.len
+        for i in 0..from.len { if open[i] && (least == from.len || std.bytes.cmp(heads[i].word.view_of(), heads[least].word.view_of()) is .Less) { least = i } }
+        if least == from.len { break }
+        word.clear()
+        word.push_bytes(heads[least].word.view_of())
+        for i in least..from.len {
+            if !open[i] || !std.bytes.eq(heads[i].word.view_of(), word.view_of()) { continue }
+            plan.tokens += copy_list(heads[i].list, from[i].data(), places, moved[i], lengths, mut list, mut room)
+            open[i] = heads[i].next(from[i].data())
+        }
+        if list.df > 0 {
+            let at = out.at() - start
+            dictionary.add(word.view_of(), list.finish(at, mut out.body))
+            if out.body.len() > 1 << 20 { if !go_on() { fail stopped() }; out.spill(0)? }
+        }
+    }
+    let (words, x) = DictionaryOut.finish(move dictionary)
+    plan.words = x
+    plan.words.lists = start
+    plan.words.at = out.at()
+    out.put(words.view_of())?
+    put_lengths(mut plan, lengths.view_of(), mut out)?
+    plan
+}
+
+/// Gives how many words that were.
+priv fn copy_list(l: List, d: [u8], places: bool, moved: Moved, lengths: Vec<u8>, mut list: ListOut, mut room: Vec<u32>) -> u64 {
+    let c = l.cursor(d, places)
+    let p = if places { l.places(d) } else { Places.none() }
+    let n: u64 = 0
+    while c.doc != NO_DOC {
+        let to = new_number(moved, c.doc)
+        if to != NO_DOC {
+            let count = if places { c.count(d) } else { 1 }
+            n += count.to_u64()
+            list.add(to, count, lengths[to.to_u64()])
+            if places {
+                p.read(d, c.place_number(d), count, 0, mut room)
+                let last: u32 = 0
+                for x in room { list.place(x - last); last = x }
+            }
+        }
+        let _ = c.next(d)
+    }
+    n
+}
+
+priv fn merge_column(from: [Segment], moved: [Moved], f: u64, docs: u32, mut out: FileOut) -> Column needs { std.sys.Fs } fails { Broken } {
+    let values: Vec<u64> = std.Vec.filled(docs.to_u64(), 0u64)
+    let present: Vec<u64> = std.Vec.filled(words_for(docs), 0u64)
+    for i in 0..from.len {
+        let (c, d) = (from[i].fields[f].column, from[i].data())
+        for doc in 0..from[i].docs {
+            let to = new_number(moved[i], doc).to_u64()
+            if to != NO_DOC.to_u64() && c.has(d, doc) { values[to] = c.value(d, doc); present[to >> 6] |= 1u64 << (to & 63) }
+        }
+    }
+    let start = out.at()
+    let c = Column.write(values.view_of(), present.view_of(), docs, start, mut out.body)
+    out.spill(1 << 20)?
+    c
+}
