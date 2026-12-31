@@ -4,9 +4,9 @@ Lock {
       name: "kv"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:19af690928c9f5fd1a99d405fa19a6f25bc931e00aed4f2f020a79ee0b4f1de6"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:1f181d2e9cd71e83bdb7f00a5a67479d6303509da194b0860b1d19f9542c7bb7"
       path: "pkg/kv"
       caps: [.Fs]
     }
@@ -14,18 +14,18 @@ Lock {
       name: "lz4"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:86c47c4816531f9432cbe6f105aa520f59c1a99865b19c42318f41d57abf9533"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:3406febd2e46c00e23262c0be085db9e1a48bc3a1a610015146f28533c96f380"
       path: "pkg/lz4"
     }
     LockedDep {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:4e403bb44039226f861fe18384b2f20dc3f049853fe9547b1a1c4ae54596886c"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:42f8434bc39f7cae8ecae7c61b4977fda13f4e53e66e8e8e7f281e5a90e6071b"
       path: "pkg/regex"
     }
   ]
