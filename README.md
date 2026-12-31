@@ -84,7 +84,7 @@ In the comparison of 31 December 2026 (10 sets of random documents and questions
 
 On purpose:
 
-- **The number of hits of a phrase of three words or more with a slop.** In `doc_count`, `must_not` and a sorted search Rust forgets how far the first words were moved, so it counts more than it finds. The hits of a normal search are the same. Their score can differ a little, as it does between two runs of the Rust one: it hangs on which word is the rarest in a segment.
+- **The number of hits of a phrase of three words or more with a slop.** In `doc_count`, `must_not` and a sorted search Rust forgets how far the first words were moved, so it counts more than it finds. The hits of a normal search are the same. Their score, and that of a phrase of two words with a slop, can differ a little, as it does between two runs of the Rust one: it hangs on which word is the rarest in a segment.
 - `fuzzy` with `prefix: true` also finds words that begin like that, as the contract says. Rust takes it to mean that two swapped letters are one mistake.
 - A range without bounds gives every document with a value. Rust fails.
 - To count a question that the search refuses is refused in the same words. In Rust the call breaks.

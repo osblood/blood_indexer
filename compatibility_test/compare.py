@@ -49,10 +49,10 @@ def hits(a, b, page_full, sort):
     return []
 
 
-def loose_phrase(q):
+def loose_phrase(q, words=3):
     """Has it a phrase of three words or more that may be moved? Those Rust counts wider than it finds them."""
     leaves = [q.get("leaf"), (q.get("boost") or {}).get("query"), *(l for part in (q.get("boolean") or {}).values() for l in part or [])]
-    return [l for l in leaves if l and l["type"] == "phrase" and l.get("slop") and len(l["value"].split()) > 2]
+    return [l for l in leaves if l and l["type"] == "phrase" and l.get("slop") and len(l["value"].split()) >= words]
 
 
 def difference(method, params, a, b):
@@ -75,7 +75,12 @@ def difference(method, params, a, b):
         if req.get("limit") == 1000 and not out:  # All documents: every one is compared.
             x, y = sorted(map(key, a["hits"])), sorted(map(key, b["hits"]))
             return out + [f"doc {p} | {q}" for p, q in zip(x, y) if p != q][:3]
-        return out + hits(a["hits"], b["hits"], full, req.get("sort"))
+        differ = hits(a["hits"], b["hits"], full, req.get("sort"))
+        # Two words that may be moved: the same documents, but a score that hangs on the rarest word of the segment, also
+        # between two runs of Rust: --itself.
+        if not out and differ and differ[0].startswith("score") and loose_phrase(req.get("query") or {}, 2):
+            return ["LOOSE SCORE"]
+        return out + differ
     if method in ("db_create", "db_info", "db_list", "db_seed_sample") and "error" not in str(a)[:10]:
         bare = lambda x: [bare(i) for i in x] if isinstance(x, list) else {k: v for k, v in x.items() if k != "size_bytes"} if isinstance(x, dict) else x
         a, b = bare(a), bare(b)
