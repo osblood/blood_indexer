@@ -138,12 +138,11 @@ component IdxFrame(active: string, db: string = "", closed_csv: string = "", pen
                     El style="padding-bottom:8px;border-bottom:1px solid var(--line)"
                         Row gap=2 align=center wrap=true
                             DatabaseSelector options=db_options value=eff_db prefix="DB:" placeholder="Select database…" creatable=true create_label="+ Create Database…"
-                                on change
-                                    if "pick_db" in handles: emit pick_db(picked=value)
-                                    if !("pick_db" in handles): nav(to=(active == "system" ? "main" : active) + "?db=" + value + (closed_csv != "" ? "&closed=" + closed_csv : ""))
+                                # Each page takes the other database itself, and begins anew with it.
+                                on change: emit pick_db(picked=value)
                                 on create
-                                    if "create_db" in handles: emit create_db()
-                                    if !("create_db" in handles): nav(to="main?creating=true" + (eff_db != "" ? "&db=" + eff_db : ""))
+                                    if active == "main": emit create_db()
+                                    if active != "main": nav(to="main?creating=true" + (eff_db != "" ? "&db=" + eff_db : ""))
                             if eff_db != "" && eff_db in closed_list
                                 Pill "Closed (in RAM)" tone=warning
                             elif eff_db != "" && has_active_db
