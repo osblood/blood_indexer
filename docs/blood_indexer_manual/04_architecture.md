@@ -34,6 +34,32 @@ Blood Indexer is organized as five standalone Blood libraries plus a thin RPC an
 
 Because the five libraries under `lib/` have zero dependency on RPC or Hero networking, other Blood apps can embed full-text search directly in four lines of code (`fulltext.Index.create`, `add`, `commit`, `search`).
 
+## Service Domains
+
+Applications call Blood Indexer through `hero_router` JSON-RPC at `/local/blood_indexer/api/<domain>/rpc` or directly over the binary Unix socket `~/hero/var/sockets/local/blood_indexer/rpc_bin.sock`. No TCP or UDP ports are opened.
+
+<!-- mdbooklet:avoid-break-start -->
+| Domain | Purpose | Key Methods |
+|---|---|---|
+| `db` | Create, list, inspect, seed, close, and delete search databases and schemas. | `db_create`, `db_list`, `db_info`, `db_schema_get`, `db_seed_sample`, `db_close`, `db_delete` |
+| `docs` | Ingest, batch-import, atomically upsert, delete, commit, count, and search documents. | `doc_add`, `doc_add_batch`, `doc_upsert`, `doc_delete`, `index_commit`, `index_reload`, `doc_search`, `doc_count` |
+| `system` | Monitor daemon liveness, uptime, database/document totals, and run graceful admin shutdown. | `ping`, `system_stats`, `system_shutdown` |
+<!-- mdbooklet:avoid-break-end -->
+
+## Capabilities
+
+<!-- mdbooklet:avoid-break-start -->
+| Capability | Summary |
+|---|---|
+| **Full-text search** | BM25-ranked `match` queries, exact `term`, `phrase` with configurable word-gap `slop`, `prefix`, `regex`, and typo-tolerant `fuzzy` queries (Levenshtein edit distance 1–2). |
+| **Structured filtering & sorting** | Columnar `fast` fields on `u64`, `i64`, `f64`, and `date` columns power range filters (`gt`, `gte`, `lt`, `lte`) and deterministic ascending/descending pagination. |
+| **Boolean & boosted queries** | Compose `must` (AND), `should` (OR / relevance boost), and `must_not` (NOT) clauses, or wrap any leaf query in a score multiplier (`boost`). |
+| **Multi-value fields** | Store and search arrays of values per field via `multi_fields`, returned intact in `multi_doc` alongside scalar fields. |
+| **Crash-safe durability** | Writes buffer in RAM until `index_commit` flushes a new immutable segment and atomically renames `index.json`. Graceful shutdown commits pending buffers automatically. |
+| **Zero-downtime compaction** | Eight or more small neighboring segments merge in the background ~30 seconds after commit without blocking concurrent searches. |
+| **Built-in native UI** | Six interactive Hero Navigator screens (`Databases`, `Schema Builder`, `Documents Browser`, `Search Workbench`, `Index Maintenance`, `Server Health`) embedded directly in `hindex`. |
+<!-- mdbooklet:avoid-break-end -->
+
 ## On-Disk Layout and Commit Safety
 
 Each database lives in its own directory under `$PATH_VAR/blood_indexer/<db>/`:
@@ -46,6 +72,14 @@ Each database lives in its own directory under `$PATH_VAR/blood_indexer/<db>/`:
 | `lock` | Exclusive non-blocking file lock preventing two processes from mutating the same index directory concurrently. |
 
 Every `doc_search` grabs a shared reference to the newest `View` snapshot before touching disk. Commits and background merges create brand-new segment files and swap in a new `View` atomically, so readers never wait for writers and never observe partial commits.
+
+## Compatibility with Rust `hero_indexer`
+
+Blood Indexer is a drop-in RPC replacement for `hero_indexer` validated across more than 63,000 randomized differential compatibility calls. Keep three operational points in mind when migrating:
+
+- **Separate on-disk storage:** Blood Indexer stores its own immutable segment format in `~/hero/var/blood_indexer` and does not read Tantivy index files. Data owners re-index documents into Blood Indexer after switching.
+- **Immediate visibility after commit:** Every `doc_search` captures a snapshot of the latest committed segments automatically. `index_reload` is preserved for full contract compatibility and succeeds as a fast schema check.
+- **Deliberate behavioral improvements:** Unbounded `range` queries return every document that carries a value; `fuzzy` with `prefix: true` matches prefix-anchored typos as specified in the contract; `doc_count` on multi-word sloppy phrases matches `doc_search` exactly; and invalid queries return consistent validation errors rather than failing the transport.
 
 ## Measured Performance vs. Rust Tantivy
 

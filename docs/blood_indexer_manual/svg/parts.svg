@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" font-family="ui-monospace, Menlo, Consolas, 'DejaVu Sans Mono', monospace" role="img" aria-label="Apps, agents and a window ask hindex through the router. New texts wait in memory until a commit puts them on the disk, where a search finds them">
+<defs><marker id="r" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0L9 4L0 8z" fill="#ff4258"/></marker><marker id="d" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0L9 4L0 8z" fill="#c9c3bc"/></marker></defs>
+<rect width="960" height="540" fill="#0a0a0a"/>
+<rect x="20" y="20" width="85" height="24" fill="#ff4258"/>
+<text x="28" y="37" font-size="14" fill="#0a0a0a" font-weight="600">WHO ASKS</text>
+<rect x="20" y="54" width="290" height="62" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="32" y="79" font-size="15" fill="#f4f1ee" font-weight="600">Apps and services</text>
+<text x="32" y="102" font-size="13" fill="#c9c3bc">put texts in, and search</text>
+<rect x="335" y="54" width="290" height="62" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="347" y="79" font-size="15" fill="#f4f1ee" font-weight="600">Agents and flows</text>
+<text x="347" y="102" font-size="13" fill="#c9c3bc">call it as any service</text>
+<rect x="650" y="54" width="290" height="62" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="662" y="79" font-size="15" fill="#f4f1ee" font-weight="600">You, in the window</text>
+<text x="662" y="102" font-size="13" fill="#c9c3bc">Indexer, in the Navigator</text>
+<polyline points="165,116 165,146" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<polyline points="480,116 480,146" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<polyline points="795,116 795,146" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<rect x="20" y="148" width="920" height="42" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="32" y="173" font-size="15" fill="#f4f1ee" font-weight="600">The router: passes the call on, and says who asks</text>
+<polyline points="480,190 480,222" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<rect x="20" y="224" width="920" height="82" rx="6" fill="#161413" stroke="#ff4258" stroke-width="2"/>
+<text x="32" y="249" font-size="15" fill="#f4f1ee" font-weight="600">hindex</text>
+<text x="32" y="272" font-size="13" fill="#c9c3bc">cuts each text into words, and writes down where each word stands</text>
+<text x="32" y="292" font-size="13" fill="#c9c3bc">for a question: finds the texts, and puts the best on top</text>
+<polyline points="200,306 200,372" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<polyline points="668,372 668,308" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<text x="212" y="345" font-size="13" fill="#c9c3bc">a new text</text>
+<text x="680" y="345" font-size="13" fill="#c9c3bc">a search reads here</text>
+<rect x="20" y="374" width="360" height="82" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="32" y="399" font-size="15" fill="#f4f1ee" font-weight="600">In memory</text>
+<text x="32" y="422" font-size="13" fill="#c9c3bc">what was added, and is not found yet</text>
+<text x="32" y="442" font-size="13" fill="#c9c3bc">a crash loses it</text>
+<polyline points="380,415 558,415" fill="none" stroke="#ff4258" stroke-width="2" marker-end="url(#r)"/>
+<text x="469" y="404" font-size="14" fill="#c9c3bc" text-anchor="middle">commit</text>
+<rect x="560" y="374" width="380" height="122" rx="6" fill="#161413" stroke="#3a3431" stroke-width="1.5"/>
+<text x="572" y="399" font-size="15" fill="#f4f1ee" font-weight="600">On your disk: a folder for each index</text>
+<text x="572" y="422" font-size="13" fill="#c9c3bc">the words, and where they stand</text>
+<text x="572" y="442" font-size="13" fill="#c9c3bc">the texts themselves</text>
+<text x="572" y="462" font-size="13" fill="#c9c3bc">numbers and dates, to sort by</text>
+<text x="572" y="482" font-size="13" fill="#c9c3bc">in ~/hero/var/blood_indexer</text>
+</svg>
