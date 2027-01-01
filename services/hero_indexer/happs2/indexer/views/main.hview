@@ -233,50 +233,39 @@ IdxFrame "main" db=eff_db closed_csv=closed
                         set status_filter = "all"
     else
         Card title=("Indexes (" + string(size(sorted_dbs)) + " of " + string(size(all_dbs)) + ")")
-            El style="overflow-x:auto"
-                El tag="table" style="width:100%;border-collapse:collapse;font-size:13px"
-                    El tag="thead"
-                        El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                            El "Database" tag="th" style="padding:8px 10px"
-                            El "Documents" tag="th" style="padding:8px 10px;text-align:right"
-                            El "Disk Size" tag="th" style="padding:8px 10px;text-align:right"
-                            El "RAM Status" tag="th" style="padding:8px 10px"
-                            El "Actions" tag="th" style="padding:8px 10px;text-align:right"
-                    El tag="tbody"
-                        for d in sorted_dbs key d.db max 250
-                            El tag="tr" style=("border-bottom:1px solid var(--line);background:" + (d.db == eff_db ? "var(--sel)" : "transparent"))
-                                El tag="td" style="padding:8px 10px"
-                                    El tag="button" class="hcu-link" label=("Inspect database " + d.db) style="font-family:monospace;font-weight:600"
-                                        on click: set db = d.db
-                                        El d.db tag="span"
-                                El string(d.doc_count) tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
-                                El tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
-                                    Size d.size_bytes
-                                El tag="td" style="padding:8px 10px"
-                                    if d.db in closed_list
-                                        Pill "Closed" tone=warning
-                                    else
-                                        Pill "Active" tone=success
-                                El tag="td" style="padding:8px 10px;text-align:right"
-                                    Row gap=1 justify=end wrap=true
-                                        Button "Search" size=sm
-                                            on click
-                                                set closed = closed_list.filter(x, x != d.db).join(",")
-                                                browse ("search?db=" + d.db + (size(closed_list.filter(x, x != d.db)) > 0 ? "&closed=" + closed_list.filter(x, x != d.db).join(",") : ""))
-                                        Button "Schema" size=sm
-                                            on click: browse ("schema?db=" + d.db + (closed != "" ? "&closed=" + closed : ""))
-                                        Button "Docs" size=sm
-                                            on click
-                                                set closed = closed_list.filter(x, x != d.db).join(",")
-                                                browse ("documents?db=" + d.db + (size(closed_list.filter(x, x != d.db)) > 0 ? "&closed=" + closed_list.filter(x, x != d.db).join(",") : ""))
-                                        if d.db in closed_list
-                                            Button "Open" size=sm tone=primary
-                                                on click: reopen_action(target=d.db)
-                                        else
-                                            Button "Close" size=sm
-                                                on click: set close_target = d.db
-                                        Button "Delete" size=sm tone=danger
-                                            on click: set del_target = d.db
+            Table sorted_dbs as d key=d.db search=false page_size=25 selected=eff_db
+                Col "Database" by=d.db
+                    Link d.db
+                        on click: set db = d.db
+                Col "Documents" by=d.doc_count align=right width="120px"
+                    Text string(d.doc_count) mono=true
+                Col "Disk Size" by=d.size_bytes align=right width="120px"
+                    Size d.size_bytes
+                Col "RAM Status" by=(d.db in closed_list ? "Closed" : "Active") width="120px"
+                    if d.db in closed_list
+                        Pill "Closed" tone=warning
+                    else
+                        Pill "Active" tone=success
+                Col "Actions" sort=false align=right width="380px"
+                    Row gap=1 justify=end wrap=true
+                        Button "Search" size=sm
+                            on click
+                                set closed = closed_list.filter(x, x != d.db).join(",")
+                                browse ("search?db=" + d.db + (size(closed_list.filter(x, x != d.db)) > 0 ? "&closed=" + closed_list.filter(x, x != d.db).join(",") : ""))
+                        Button "Schema" size=sm
+                            on click: browse ("schema?db=" + d.db + (closed != "" ? "&closed=" + closed : ""))
+                        Button "Docs" size=sm
+                            on click
+                                set closed = closed_list.filter(x, x != d.db).join(",")
+                                browse ("documents?db=" + d.db + (size(closed_list.filter(x, x != d.db)) > 0 ? "&closed=" + closed_list.filter(x, x != d.db).join(",") : ""))
+                        if d.db in closed_list
+                            Button "Open" size=sm tone=primary
+                                on click: reopen_action(target=d.db)
+                        else
+                            Button "Close" size=sm
+                                on click: set close_target = d.db
+                        Button "Delete" size=sm tone=danger
+                            on click: set del_target = d.db
 
     # Selected Database Inspector Card (IDX-DB-T03)
     if eff_db != ""
@@ -388,34 +377,26 @@ IdxFrame "main" db=eff_db closed_csv=closed
                 if size(draft_fields) == 0
                     Alert "Add at least one field or pick a template above before creating the database." tone=info
                 else
-                    El style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px"
-                        El tag="table" style="width:100%;border-collapse:collapse;font-size:12px"
-                            El tag="thead"
-                                El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                                    El "Field" tag="th" style="padding:6px 10px"
-                                    El "Type" tag="th" style="padding:6px 10px"
-                                    El "Flags" tag="th" style="padding:6px 10px"
-                                    El "Tokenizer" tag="th" style="padding:6px 10px"
-                                    El "" tag="th" style="padding:6px 10px;text-align:right"
-                            El tag="tbody"
-                                for f in draft_fields key f.name max 64
-                                    El tag="tr" style="border-bottom:1px solid var(--line)"
-                                        El f.name tag="td" style="padding:6px 10px;font-family:monospace;font-weight:600"
-                                        El string(f.field_type) tag="td" style="padding:6px 10px;font-family:monospace"
-                                        El tag="td" style="padding:6px 10px"
-                                            Row gap=1 wrap=true
-                                                if f.stored
-                                                    Pill "Stored" tone=success
-                                                if f.indexed
-                                                    Pill "Indexed" tone=primary
-                                                if f.fast
-                                                    Pill "Fast" tone=info
-                                                if f.indexed && string(f.field_type) in ["str", "u64", "i64"]
-                                                    Pill "Upsert Key" tone=accent
-                                        El (f.tokenizer != "" ? f.tokenizer : "—") tag="td" style="padding:6px 10px;font-family:monospace"
-                                        El tag="td" style="padding:6px 10px;text-align:right"
-                                            Button "Remove" size=sm
-                                                on click: set draft_fields = draft_fields.filter(x, x.name != f.name)
+                    Table draft_fields as f key=f.name search=false page_size=0
+                        Col "Field" by=f.name
+                            Text f.name mono=true weight=bold
+                        Col "Type" by=string(f.field_type) width="80px"
+                            Text string(f.field_type) mono=true
+                        Col "Flags" sort=false width="240px"
+                            Row gap=1 wrap=true
+                                if f.stored
+                                    Pill "Stored" tone=success
+                                if f.indexed
+                                    Pill "Indexed" tone=primary
+                                if f.fast
+                                    Pill "Fast" tone=info
+                                if f.indexed && string(f.field_type) in ["str", "u64", "i64"]
+                                    Pill "Upsert Key" tone=accent
+                        Col "Tokenizer" by=f.tokenizer width="100px"
+                            Text (f.tokenizer != "" ? f.tokenizer : "—") mono=true
+                        Col "" sort=false align=right width="100px"
+                            Button "Remove" size=sm
+                                on click: set draft_fields = draft_fields.filter(x, x.name != f.name)
 
         slot actions
             Button "Cancel"

@@ -42,14 +42,22 @@ state batch_json: string = "[\n  {\n    \"fields\": {\n      \"id\": \"batch_1\"
 state upsert_key: string = ""
 state upsert_val: string = ""
 
+# The loss that the person agreed to, in the words that were shown.
+state agreed: string = ""
+
 # Delete-by-term states
 state del_open: bool = false
 state del_field: string = ""
 state del_val: string = ""
 state del_auto_sync: bool = true
 
+# A date as the service gives it, `2026-01-31 9:05:00.0 +00:00:00`, as it takes it: RFC 3339.
+fn as_given(ft: string, v: string) -> string = ft == "date" && v.endsWith(" +00:00:00") ? v.split(" ")[0] + "T" + (v.split(" ")[1].indexOf(":") == 1 ? "0" : "") + v.split(" ")[1] + "Z" : v
 fn esc_json(s: string) -> string = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
 fn check_val(ft: string, v: string) -> string = v == "" ? "" : ft == "u64" && !v.matches("^[0-9]+$") ? "must be an unsigned integer (u64)" : ft == "i64" && !v.matches("^-?[0-9]+$") ? "must be a signed integer (i64)" : ft == "f64" && !v.matches("^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$") ? "must be a number (f64)" : ft == "bool" && !(v in ["true", "false"]) ? "must be 'true' or 'false' (bool)" : ft == "date" && !v.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}.*$") ? "must be an RFC 3339 timestamp e.g. 2026-11-12T12:00:00Z (date)" : ft == "ip" && !v.matches("^[0-9a-fA-F:.]+$") ? "must be an IPv4 or IPv6 address (ip)" : ""
+
+# What doc_search leaves out, or gives without a text.
+fn unreadable(stored: bool, ft: string) -> bool = !stored || ft in ["bytes", "ip"]
 
 let node = ui.node == "" ? "local" : ui.node
 
@@ -97,6 +105,7 @@ query del_count_q = blood_indexer.docs.doc_count(req={db=eff_db, query={leaf={ty
     debounce 300ms
 
 let hits = docs_q.?value.?hits.orValue([])
+let rows = lists.range(size(hits)).map(i, {i=i, doc=hits[i].doc, multi=hits[i].?multi_doc.orValue({})})
 let total_docs = count_q.?value.orValue(docs_q.?value.?total_hits.orValue(0))
 let shown_from = total_docs == 0 ? 0 : offset + 1
 let shown_to = offset + size(hits)
@@ -131,11 +140,28 @@ let unknown_single_fields = (single_fkeys + single_mkeys).distinct().filter(k, s
 let typed_single_errs = sfields.map(f, {name=f.name, err=check_val(string(f.field_type), active_single_doc.fields[?f.name].orValue(""))}).filter(x, x.err != "")
 let single_Multi_errs = sfields.map(f, {name=f.name, bad=active_single_doc.multi_fields[?f.name].orValue([]).filter(v, check_val(string(f.field_type), v) != "")}).filter(x, size(x.bad) > 0)
 
-let single_val_err = edit_mode == "json" && !raw_json_valid ? "Invalid JSON syntax: provide {\"fields\": {...}, \"multi_fields\": {...}} or a flat {\"field\": \"value\"} object." : size(unknown_single_fields) > 0 ? ("Field '" + unknown_single_fields[0] + "' is not declared in schema for '" + eff_db + "' (declared: " + schema_names.join(", ") + ")") : size(typed_single_errs) > 0 ? ("Field '" + typed_single_errs[0].name + "' " + typed_single_errs[0].err) : size(single_Multi_errs) > 0 ? ("Multi-field '" + single_Multi_errs[0].name + "' contains invalid value for its schema type") : (size(single_fkeys) == 0 && size(single_mkeys) == 0 ? "Provide at least one non-empty field value." : "")
+let twice = single_fkeys.filter(k, k in single_mkeys)
 
+let single_val_err = edit_mode == "json" && !raw_json_valid ? "Invalid JSON syntax: provide {\"fields\": {...}, \"multi_fields\": {...}} or a flat {\"field\": \"value\"} object." : size(unknown_single_fields) > 0 ? ("Field '" + unknown_single_fields[0] + "' is not declared in schema for '" + eff_db + "' (declared: " + schema_names.join(", ") + ")") : size(twice) > 0 ? ("Field '" + twice[0] + "' stands in fields and in multi_fields: its value would be stored twice. Keep it in one of them.") : size(typed_single_errs) > 0 ? ("Field '" + typed_single_errs[0].name + "' " + typed_single_errs[0].err) : size(single_Multi_errs) > 0 ? ("Multi-field '" + single_Multi_errs[0].name + "' contains invalid value for its schema type") : (size(single_fkeys) == 0 && size(single_mkeys) == 0 ? "Provide at least one non-empty field value." : "")
+
+let upsert_key_type = sfields.filter(f, f.name == eff_upsert_key).map(f, string(f.field_type)).first().orValue("")
 let upsert_key_in_doc = active_single_doc.fields[?eff_upsert_key].orValue("")
 let upsert_eff_val = edit_mode == "json" && upsert_val.trim() == "" ? upsert_key_in_doc : upsert_val.trim()
 let upsert_val_err = size(upsert_keys) == 0 ? "This database has no eligible upsert key fields (requires an indexed str, u64, or i64 field)." : eff_upsert_key == "" ? "Select an upsert key field." : upsert_eff_val == "" ? ("Enter the upsert key value for '" + eff_upsert_key + "'.") : (edit_mode == "json" && upsert_key_in_doc != upsert_eff_val ? ("In Raw JSON mode, fields." + eff_upsert_key + " ('" + upsert_key_in_doc + "') must equal the upsert key value ('" + upsert_eff_val + "').") : single_val_err)
+
+# An upsert removes every document with this key and puts this one in its place. So it
+# is asked first what would be lost: fields that the service cannot give back (not
+# stored, or of a type that has no text), and other documents with the same key.
+let upserting = modal_open && modal_tab == "upsert" && eff_db != "" && eff_upsert_key != "" && upsert_eff_val != ""
+query same_q = blood_indexer.docs.doc_count(req={db=eff_db, query={leaf={type="term", field=eff_upsert_key, value=upsert_eff_val}}})
+    when upserting && check_val(upsert_key_type, upsert_eff_val) == ""
+    remote
+let replaces = same_q.?value.orValue(0)
+let given = single_fkeys.filter(k, active_single_doc.fields[?k].orValue("") != "") + single_mkeys
+let unseen = replaces > 0 ? sfields.filter(f, unreadable(f.stored, string(f.field_type)) && !(f.name in given)).map(f, f.name) : []
+let loss = (size(unseen) > 0 ? "The index cannot give back " + unseen.join(", ") + ". What the stored document has there is gone after this, unless you fill it in. " : "") + (replaces > 1 ? string(replaces) + " documents have " + eff_upsert_key + " = '" + upsert_eff_val + "'. All of them are replaced by this one." : "")
+let loss_id = eff_db + "|" + eff_upsert_key + "|" + upsert_eff_val + "|" + loss
+let loss_ok = loss == "" || agreed == loss_id
 
 # Parse & Validate Batch JSON / JSONL (IDX-DOC-R14, IDX-DOC-T06, IDX-DOC-T07)
 let batch_trimmed = batch_json.trim()
@@ -152,6 +178,21 @@ let first_batch_err = batch_item_errs.first().orValue({idx=0, unknown=[""], type
 let batch_val_err = !batch_json_ok ? "Invalid JSON / JSONL batch payload: provide a JSON array of documents or newline-delimited JSON objects." : size(batch_docs) == 0 ? "Batch array is empty — include at least 1 document." : size(batch_item_errs) > 0 ? (size(first_batch_err.unknown) > 0 ? ("Item #" + string(first_batch_err.idx) + ": Field '" + first_batch_err.unknown.first().orValue("") + "' is not declared in schema for '" + eff_db + "'") : ("Item #" + string(first_batch_err.idx) + ": Field '" + first_batch_err.type_bad.first().orValue({name="", err=""}).name + "' " + first_batch_err.type_bad.first().orValue({name="", err=""}).err)) : ""
 
 let del_matches = del_count_q.?value.orValue(0)
+
+# Opens a document to change it. `doc` has the last value of a field with more, and
+# `multi_doc` has all of them: such a field goes in multi_fields only.
+action edit_hit(i: int) = local
+    do
+        set sel = i
+        set form_entries = rows[i].doc.map(k, k).filter(k, !(k in rows[i].multi.map(m, m)) && !sfields.exists(f, f.name == k && unreadable(f.stored, string(f.field_type)))).map(k, {k=k, v=as_given(sfields.filter(f, f.name == k).map(f, string(f.field_type)).first().orValue(""), rows[i].doc[?k].orValue(""))})
+        set multi_entries = rows[i].multi.map(k, k).map(k, {k=k, vals=rows[i].multi[?k].orValue([])})
+        set raw_single_json = json.encode({fields=form_entries.transformMapEntry(n, e, {e.k: e.v}), multi_fields=rows[i].multi})
+        set upsert_key = upsert_keys.filter(k, rows[i].doc[?k].orValue("") != "").first().orValue(upsert_keys.first().orValue(""))
+        set upsert_val = rows[i].doc[?upsert_key].orValue("")
+        set agreed = ""
+        set write_err = ""
+        set modal_tab = "upsert"
+        set modal_open = true
 
 # Chained Commit & Reload actions
 action reload_only(target: string, msg: string) = call blood_indexer.docs.index_reload(db=target)
@@ -312,47 +353,37 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
                             on change
                                 set limit = int(value)
                                 set offset = 0
-                    El style="overflow-x:auto"
-                        El tag="table" style="width:100%;border-collapse:collapse;font-size:13px"
-                            El tag="thead"
-                                El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                                    El "#" tag="th" style="padding:8px 8px;width:44px"
-                                    for col in stored_cols key col max 4
-                                        El col tag="th" style="padding:8px 10px"
-                                    El "Multi" tag="th" style="padding:8px 8px"
-                                    El "Actions" tag="th" style="padding:8px 10px;text-align:right"
-                            El tag="tbody"
-                                for i, h in hits key string(offset + i) max 100
-                                    El tag="tr" style=("cursor:pointer;border-bottom:1px solid var(--line);background:" + (i == safe_sel ? "var(--sel)" : "transparent"))
-                                        on click: set sel = i
-                                        El string(offset + i + 1) tag="td" style="padding:8px 8px;font-family:monospace;color:var(--faint)"
-                                        for col in stored_cols key col max 4
-                                            El tag="td" style="padding:8px 10px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                                                El (h.doc[?col].orValue("—")) tag="span"
-                                        El tag="td" style="padding:8px 8px"
-                                            if size(h.?multi_doc.orValue({})) > 0
-                                                Pill ("+" + string(size(h.?multi_doc.orValue({}))) + " multi") tone=info
-                                            else
-                                                Text "—" tone=faint
-                                        El tag="td" style="padding:8px 10px;text-align:right"
-                                            Row gap=1 justify=end
-                                                Button "Edit" size=sm
-                                                    on click
-                                                        set sel = i
-                                                        set form_entries = h.doc.map(k, k).map(k, {k=k, v=h.doc[?k].orValue("")})
-                                                        set multi_entries = h.?multi_doc.orValue({}).map(k, k).map(k, {k=k, vals=h.?multi_doc.orValue({})[?k].orValue([])})
-                                                        set raw_single_json = json.encode({fields=h.doc, multi_fields=h.?multi_doc.orValue({})})
-                                                        if size(upsert_keys) > 0: set upsert_key = upsert_keys.first().orValue("")
-                                                        if size(upsert_keys) > 0: set upsert_val = h.doc[?(upsert_keys.first().orValue(""))].orValue("")
-                                                        set write_err = ""
-                                                        set modal_tab = "upsert"
-                                                        set modal_open = true
-                                                if default_key != "" && h.doc[?default_key].orValue("") != ""
-                                                    Button "Delete" size=sm tone=danger
-                                                        on click
-                                                            set del_field = default_key
-                                                            set del_val = h.doc[?default_key].orValue("")
-                                                            set del_open = true
+                    Table rows as h key=string(h.i) search=false page_size=0 selected=string(safe_sel)
+                        on select: set sel = int(key)
+                        Col "#" sort=false width="52px"
+                            Text string(offset + h.i + 1) mono=true tone=faint
+                        if size(stored_cols) > 0
+                            Col stored_cols[0] sort=false
+                                Text h.doc[?stored_cols[0]].orValue("—") lines=1
+                        if size(stored_cols) > 1
+                            Col stored_cols[1] sort=false
+                                Text h.doc[?stored_cols[1]].orValue("—") lines=1
+                        if size(stored_cols) > 2
+                            Col stored_cols[2] sort=false
+                                Text h.doc[?stored_cols[2]].orValue("—") lines=1
+                        if size(stored_cols) > 3
+                            Col stored_cols[3] sort=false
+                                Text h.doc[?stored_cols[3]].orValue("—") lines=1
+                        Col "Multi" sort=false width="90px"
+                            if size(h.multi) > 0
+                                Pill ("+" + string(size(h.multi)) + " multi") tone=info
+                            else
+                                Text "—" tone=faint
+                        Col "Actions" sort=false align=right width="160px"
+                            Row gap=1 justify=end
+                                Button "Edit" size=sm
+                                    on click: edit_hit(i=h.i)
+                                if default_key != "" && h.doc[?default_key].orValue("") != ""
+                                    Button "Delete" size=sm tone=danger
+                                        on click
+                                            set del_field = default_key
+                                            set del_val = h.doc[?default_key].orValue("")
+                                            set del_open = true
 
                     # Pagination Footer (IDX-DOC-T01, IDX-DOC-T02)
                     Row gap=2 align=center justify=between wrap=true
@@ -370,15 +401,7 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
                         slot actions
                             CopyButton json.encode(sel_hit) label="Copy JSON" size=sm
                             Button "Edit / Upsert" size=sm
-                                on click
-                                    set form_entries = sel_hit.doc.map(k, k).map(k, {k=k, v=sel_hit.doc[?k].orValue("")})
-                                    set multi_entries = sel_multi.map(k, k).map(k, {k=k, vals=sel_multi[?k].orValue([])})
-                                    set raw_single_json = json.encode({fields=sel_hit.doc, multi_fields=sel_multi})
-                                    if size(upsert_keys) > 0: set upsert_key = upsert_keys.first().orValue("")
-                                    if size(upsert_keys) > 0: set upsert_val = sel_hit.doc[?(upsert_keys.first().orValue(""))].orValue("")
-                                    set write_err = ""
-                                    set modal_tab = "upsert"
-                                    set modal_open = true
+                                on click: edit_hit(i=safe_sel)
                         Column gap=3
                             Text "Stored Scalar Fields (doc)" weight=bold size=13
                             if size(sel_doc_keys) == 0
@@ -441,6 +464,14 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
             if write_err != ""
                 Alert write_err title="Write Rejected by Server" tone=danger
 
+            if modal_tab == "upsert" && same_q.?error.hasValue()
+                LoadError of=same_q title="Could not look up what this replaces" method="blood_indexer.docs.doc_count" node=node retry=true
+                    on retry: reload same_q
+            elif modal_tab == "upsert" && loss != ""
+                Alert loss title="This loses data" tone=danger
+                Checkbox "Save anyway, and lose that" value=(agreed == loss_id)
+                    on change: set agreed = (agreed == loss_id ? "" : loss_id)
+
             if modal_tab == "single" || modal_tab == "upsert"
                 if modal_tab == "upsert"
                     Card padding=3
@@ -473,7 +504,7 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
                 if edit_mode == "form"
                     Column gap=2
                         Row gap=2 wrap=true
-                            for f in sfields key f.name max 64
+                            for f in sfields.filter(f, !multi_entries.exists(e, e.k == f.name)) key f.name max 64
                                 El style="flex:1;min-width:260px"
                                     Field ("Field " + f.name + " (" + string(f.field_type) + (f.fast ? " · fast" : "") + ")") error=check_val(string(f.field_type), merged_form_entries.filter(e, e.k == f.name).map(e, e.v).first().orValue(""))
                                         if string(f.field_type) == "bool"
@@ -498,6 +529,7 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
                             Button "+ Set Multi-Field" size=sm disabled=(multi_vals_input.trim() == "" || size(schema_names) == 0)
                                 on click
                                     set multi_entries = multi_entries.filter(e, e.k != (multi_field_pick != "" ? multi_field_pick : schema_names.first().orValue(""))) + [{k=(multi_field_pick != "" ? multi_field_pick : schema_names.first().orValue("")), vals=multi_vals_input.split(",").map(x, x.trim()).filter(x, x != "")}]
+                                    set form_entries = form_entries.filter(e, e.k != (multi_field_pick != "" ? multi_field_pick : schema_names.first().orValue("")))
                                     set multi_vals_input = ""
                         if size(multi_entries) > 0
                             Column gap=1
@@ -556,5 +588,5 @@ IdxFrame "documents" db=eff_db closed_csv=closed pending_docs=pending_docs crumb
                 Button ("Import " + string(size(batch_docs)) + " Documents (doc_add_batch)") tone=primary disabled=(batch_val_err != "" || add_batch_action.running)
                     on click: add_batch_action(target=eff_db, docs=batch_docs, commit_now=auto_commit, reload_now=auto_reload)
             else
-                Button ("Upsert Document (doc_upsert)") tone=primary disabled=(upsert_val_err != "" || upsert_doc_action.running)
+                Button ("Upsert Document (doc_upsert)") tone=primary disabled=(upsert_val_err != "" || same_q.loading || same_q.?error.hasValue() || !same_q.?value.hasValue() || !loss_ok || upsert_doc_action.running)
                     on click: upsert_doc_action(target=eff_db, key_f=eff_upsert_key, key_v=upsert_eff_val, doc=active_single_doc, commit_now=auto_commit, reload_now=auto_reload)

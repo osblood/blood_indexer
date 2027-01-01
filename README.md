@@ -28,7 +28,7 @@ A search has a word, all or any words, a phrase (also with a slop), a prefix, a 
 
 ## Screens
 
-The program carries the happ `indexer`, six screens. `hnav --app blood_indexer/indexer` opens it from the running program, `hnav --app services/hero_indexer/happs2/indexer` from this folder. Change them in `happs2`; `make screens` copies them to `happs`.
+The program carries the happ `indexer`, six screens. `hnav --app blood_indexer/indexer` opens it from the running program, `hnav --app services/hero_indexer/happs2/indexer` from this folder. Change them in `happs2`.
 
 They came from `hero_indexer`. One card is gone: "Storage Footprint" showed how much the lists, documents and columns take, but those were fixed percentages of the total and not measured.
 

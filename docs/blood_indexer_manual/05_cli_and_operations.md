@@ -34,7 +34,7 @@ Run `hindex --help` to verify available flags on your installed binary. The comm
 | `hindex --delete` | Stop the service and unregister it from `hero_proc`; on-disk index data and binary stay intact. |
 | `hindex --list` | List all running instances of `hindex`. |
 | `hindex --version` / `--info` | Print service version, commit hash, and identity metadata. |
-| `hindex --meta` | Emit embedded schemas, `happs`, `happs2`, and flows as JSON. |
+| `hindex --meta` | Emit embedded schemas, `happs2`, and flows as JSON. |
 <!-- mdbooklet:avoid-break-end -->
 
 ## Repository Make Targets

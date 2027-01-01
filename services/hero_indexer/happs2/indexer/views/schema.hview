@@ -84,39 +84,28 @@ IdxFrame "schema" db=eff_db closed_csv=closed crumbs=[{label="Databases", to=("m
         Grid min=340 gap=4
             # Left Column: Declared Fields Table
             Card title=("Declared Fields (" + string(size(fields)) + ")")
-                El style="overflow-x:auto"
-                    El tag="table" style="width:100%;border-collapse:collapse;font-size:13px"
-                        El tag="thead"
-                            El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                                El "Field" tag="th" style="padding:8px 10px"
-                                El "Type" tag="th" style="padding:8px 10px"
-                                El "Stored" tag="th" style="padding:8px 10px"
-                                El "Indexed" tag="th" style="padding:8px 10px"
-                                El "Fast (Columnar)" tag="th" style="padding:8px 10px"
-                        El tag="tbody"
-                            for f in fields key f.name max 100
-                                El tag="tr" style=("cursor:pointer;border-bottom:1px solid var(--line);background:" + (f.name == eff_field ? "var(--sel)" : "transparent"))
-                                    on click: set field = f.name
-                                    El tag="td" style="padding:8px 10px"
-                                        El tag="button" class="hcu-link" label=("Inspect field " + f.name) style="font-family:monospace;font-weight:600"
-                                            on click: set field = f.name
-                                            El f.name tag="span"
-                                    El (string(f.field_type) == "str" ? "str (raw key)" : string(f.field_type)) tag="td" style="padding:8px 10px;font-family:monospace"
-                                    El tag="td" style="padding:8px 10px"
-                                        if f.stored
-                                            Pill "✓ Stored" tone=success
-                                        else
-                                            Text "—" tone=faint
-                                    El tag="td" style="padding:8px 10px"
-                                        if f.indexed
-                                            Pill "✓ Indexed" tone=primary
-                                        else
-                                            Text "—" tone=faint
-                                    El tag="td" style="padding:8px 10px"
-                                        if f.fast
-                                            Pill "✓ Fast" tone=info
-                                        else
-                                            Text "—" tone=faint
+                Table fields as f key=f.name page_size=0 selected=eff_field
+                    on select: set field = key
+                    Col "Field" by=f.name
+                        Link f.name
+                            on click: set field = f.name
+                    Col "Type" by=string(f.field_type) width="120px"
+                        Text (string(f.field_type) == "str" ? "str (raw key)" : string(f.field_type)) mono=true
+                    Col "Stored" by=(f.stored ? "stored" : "") width="95px"
+                        if f.stored
+                            Pill "✓ Stored" tone=success
+                        else
+                            Text "—" tone=faint
+                    Col "Indexed" by=(f.indexed ? "indexed" : "") width="105px"
+                        if f.indexed
+                            Pill "✓ Indexed" tone=primary
+                        else
+                            Text "—" tone=faint
+                    Col "Fast" by=(f.fast ? "fast" : "") width="80px"
+                        if f.fast
+                            Pill "✓ Fast" tone=info
+                        else
+                            Text "—" tone=faint
 
             # Right Column: Selected Field Capabilities & Tokenizer Inspector
             if has_sel

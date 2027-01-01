@@ -113,22 +113,14 @@ IdxFrame "system" db=eff_db closed_csv=closed crumbs=[{label="Databases", to=("m
             if size(top_dbs) == 0
                 EmptyState "No databases in active context." icon="database"
             else
-                El style="overflow-x:auto"
-                    El tag="table" style="width:100%;border-collapse:collapse;font-size:12px"
-                        El tag="thead"
-                            El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                                El "Database" tag="th" style="padding:6px 8px"
-                                El "Docs" tag="th" style="padding:6px 8px;text-align:right"
-                                El "Size" tag="th" style="padding:6px 8px;text-align:right"
-                        El tag="tbody"
-                            for d in top_dbs key d.db max 10
-                                El tag="tr" style="border-bottom:1px solid var(--line)"
-                                    El tag="td" style="padding:6px 8px"
-                                        Link d.db
-                                            on click: browse ("main?db=" + d.db)
-                                    El string(d.doc_count) tag="td" style="padding:6px 8px;text-align:right;font-family:monospace"
-                                    El tag="td" style="padding:6px 8px;text-align:right;font-family:monospace"
-                                        Size d.size_bytes
+                Table top_dbs as d key=d.db search=false
+                    Col "Database" by=d.db
+                        Link d.db
+                            on click: browse ("main?db=" + d.db)
+                    Col "Docs" by=d.doc_count align=right width="100px"
+                        Text string(d.doc_count) mono=true
+                    Col "Size" by=d.size_bytes align=right width="110px"
+                        Size d.size_bytes
 
     # Admin Danger Zone: Graceful Shutdown (IDX-SYS-R05..R08, IDX-SYS-T04..T05)
     Card title="Administration — Graceful Daemon Shutdown (system_shutdown)"

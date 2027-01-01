@@ -43,6 +43,58 @@ def fill():
         r.make(name)
         r.add(*[(f"d{i}", f"a quick word{i % 3} about searching", i) for i in range(40)], db=name)
         r.commit(name)
+    rich(DB + "_edit")
+    rich(DB + "_hidden", "secret")
+    rich(DB + "_twins", ids=("same", "same"))
+
+
+def rich(name, *hidden, ids=("d1",)):
+    """An index with a text of more values and a date, and fields that are not given back."""
+    r, f = Router(), lambda name, kind, stored=True: {"name": name, "field_type": kind, "stored": stored, "indexed": True, "fast": False, "tokenizer": ""}
+    r.call("db", "db_create", req={"db": name, "fields": [f("id", "str"), f("tags", "text"), f("at", "date"), f("title", "text")] + [f(h, "text", False) for h in hidden]})
+    one = lambda i, id: {"fields": {"id": id, "at": "2026-01-31T09:05:00Z", "title": f"title{i} \"quoted\"", **{h: "hiddenword" for h in hidden}}, "multi_fields": {"tags": ["red", "green, or blue"]}}
+    r.call("docs", "doc_add_batch", req={"db": name, "documents": [one(i, x) for i, x in enumerate(ids)]})
+    r.commit(name)
+
+
+def hits(name): return [{k: h.get(k) for k in ("doc", "multi_doc")} for h in Router().call("docs", "doc_search", req={"db": name})["hits"]]
+
+
+def edit(s):
+    """A document that is opened and saved is the same one after it."""
+    before = hits(DB + "_edit")
+    assert before[0]["multi_doc"] == {"tags": ["red", "green, or blue"]}, before
+    s.click(button('Edit"'))
+    s.wait("Atomic Delete", find="Atomic")
+    s.picture("open")
+    time.sleep(0.5)
+    s.click(button("Upsert Document"))
+    s.wait("Upserted", find="Upserted")
+    assert hits(DB + "_edit") == before, hits(DB + "_edit")
+
+
+def edit_hidden(s):
+    """A field that is not stored is named, and nothing is saved before the person agrees."""
+    name = DB + "_hidden"
+    s.click(button('Edit"'))
+    s.wait("cannot give back secret", find="cannot give back")
+    s.click(button("Upsert Document"))
+    time.sleep(0.7)
+    assert Router().count("hiddenword", "secret", db=name) == 1, "it was saved without the field"
+    s.picture("warned")
+    s.click(r'^(\w+)\s+switch "Save anyway', find="Save anyway")
+    s.click(button("Upsert Document"))
+    eventually("it is saved", lambda: Router().count("hiddenword", "secret", db=name) == 0)
+    assert len(hits(name)) == 1
+
+
+def edit_twins(s):
+    """Two documents with one key: saving one takes both, so that is said."""
+    s.click(button('Edit"'))
+    s.wait("2 documents have id", find="2 documents have")
+    s.click(button("Upsert Document"))
+    time.sleep(0.7)
+    assert len(hits(DB + "_twins")) == 2
 
 
 def search(s): s.wait("40 matches found", find="matches")
@@ -73,7 +125,7 @@ def seed(s):
 
 
 USES = [("search", f"q=quick&field=body&db={DB}", search), ("search", f"q=nowhere&field=body&db={DB}", none_found),
-        ("documents", f"db={DB}_gone&filter_field=id", delete), ("maintenance", f"db={DB}_use", commit), ("main", f"seed_db={DB}_seed", seed)]
+        ("documents", f"db={DB}_gone&filter_field=id", delete), ("documents", f"db={DB}_edit", edit), ("documents", f"db={DB}_hidden", edit_hidden), ("documents", f"db={DB}_twins", edit_twins), ("maintenance", f"db={DB}_use", commit), ("main", f"seed_db={DB}_seed", seed)]
 
 
 def use(one):

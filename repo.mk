@@ -5,7 +5,7 @@ CONTRACT = hero_indexer
 COMPAT_CMD = python3 compatibility_test/compare.py
 
 ##@ blood_indexer
-.PHONY: contract performance screens test-screens docs-check docs-build
+.PHONY: contract performance test-screens docs-check docs-build
 HDOCS ?= $(if $(wildcard $(HOME)/hero/bin/hdocs),$(HOME)/hero/bin/hdocs,$(shell command -v hdocs))
 
 docs-check: ## Check manual chapter order and links
@@ -21,9 +21,5 @@ contract: ## Copy the contract again from ../hero_indexer, not the screens: thos
 performance: release ## Rust beside ours: writes target/performance.json
 	@python3 performance_test/measure.py
 
-screens: ## happs (for the Rust Navigator) is a copy of happs2: change it there, then this
-	@rsync -a --delete services/hero_indexer/happs2/ services/hero_indexer/happs/
-
 test-screens: ## Open every page of the screens on the service that runs here
-	@diff -r services/hero_indexer/happs2 services/hero_indexer/happs
 	@python3 integration_test/screens.py

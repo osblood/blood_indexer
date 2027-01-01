@@ -291,32 +291,24 @@ IdxFrame "maintenance" db=eff_db closed_csv=closed pending_docs=pending_docs cru
             if size(audit_log) == 0
                 EmptyState "No maintenance operations recorded in this session yet. Run Commit, Reload, Buffer Write, or Release RAM above to track opstamp progression." icon="chart"
             else
-                El style="overflow-x:auto"
-                    El tag="table" style="width:100%;border-collapse:collapse;font-size:13px"
-                        El tag="thead"
-                            El tag="tr" style="border-bottom:1px solid var(--line);text-align:left"
-                                El "#" tag="th" style="padding:8px 8px"
-                                El "When" tag="th" style="padding:8px 10px"
-                                El "Operation" tag="th" style="padding:8px 10px"
-                                El "Opstamp" tag="th" style="padding:8px 10px;text-align:right"
-                                El "Latency" tag="th" style="padding:8px 10px;text-align:right"
-                                El "Status" tag="th" style="padding:8px 10px"
-                                El "Detail" tag="th" style="padding:8px 10px"
-                        El tag="tbody"
-                            for entry in audit_log.reverse() key entry.id max 100
-                                El tag="tr" style="border-bottom:1px solid var(--line)"
-                                    El string(entry.id) tag="td" style="padding:8px 8px;font-family:monospace;color:var(--faint)"
-                                    El tag="td" style="padding:8px 10px"
-                                        Time entry.at
-                                    El entry.op tag="td" style="padding:8px 10px;font-family:monospace;font-weight:600"
-                                    El string(entry.opstamp) tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
-                                    El (string(entry.ms) + " ms") tag="td" style="padding:8px 10px;text-align:right;font-family:monospace"
-                                    El tag="td" style="padding:8px 10px"
-                                        if entry.ok
-                                            Pill "✓ Ok" tone=success
-                                        else
-                                            Pill "✕ Error" tone=danger
-                                    El entry.detail tag="td" style="padding:8px 10px;color:var(--mut)"
+                Table audit_log.reverse() as entry key=string(entry.id) page_size=25
+                    Col "#" by=entry.id width="60px"
+                        Text string(entry.id) mono=true tone=faint
+                    Col "When" by=entry.at width="130px"
+                        Time entry.at
+                    Col "Operation" by=entry.op
+                        Text entry.op mono=true weight=bold
+                    Col "Opstamp" by=entry.opstamp align=right width="100px"
+                        Text string(entry.opstamp) mono=true
+                    Col "Latency" by=entry.ms align=right width="100px"
+                        Text (string(entry.ms) + " ms") mono=true
+                    Col "Status" by=(entry.ok ? "Ok" : "Error") filter=true width="100px"
+                        if entry.ok
+                            Pill "✓ Ok" tone=success
+                        else
+                            Pill "✕ Error" tone=danger
+                    Col "Detail" by=entry.detail
+                        Text entry.detail tone=mut
 
     Confirm ("Release RAM handles for '" + eff_db + "'?") open=close_open effect=("Commits any buffered writes to disk and unloads '" + eff_db + "' from memory. Subsequent searches or writes will transparently reopen it.") object=[["Database", eff_db], ["Action", "blood_indexer.db.db_close"]] verb="Release RAM" tone="primary"
         on confirm: close_db_action(target=eff_db)
