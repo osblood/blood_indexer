@@ -51,7 +51,7 @@ def doc(id, body, n=0):
 
 def server_pid():
     out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", r"(^|/)hindex --server"], capture_output=True, text=True).stdout.split()
-    out = [p for p in out if os.readlink(f"/proc/{p}/ns/pid") == os.readlink("/proc/self/ns/pid")]  # not those in containers
+    if os.path.isdir("/proc/self/ns"): out = [p for p in out if os.readlink(f"/proc/{p}/ns/pid") == os.readlink("/proc/self/ns/pid")]  # not those in containers
     assert len(out) == 1, f"one server, not {out}"
     return int(out[0])
 

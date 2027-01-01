@@ -2,6 +2,8 @@
 
 **Blood Indexer** (`blood_indexer`, binary `hindex`) is the native full-text search service for the Hero stack, written in the Blood language with a purpose-built segment engine in place of Tantivy. It implements the exact `hero_indexer` OpenRPC contract across the `db`, `docs`, and `system` domains, while shipping as a single 2.6 MB binary that starts in 5 ms and embeds its own six-screen Hero Navigator app (`indexer`).
 
+> **Part of Hero OS.** [Hero OS](https://bloodos.twin.tf/hero-os/) is all our apps together: one place to work for people and agents, on a machine that is yours. `hindex` is one of them.
+
 <!-- mdbooklet:image width="100%" align="center" caption="Blood Indexer Databases Overview in Hero Navigator (hnav): live KPI cards, index list, and selected database schema inspector." -->
 ![Databases Overview](img/01_databases_overview.png)
 
