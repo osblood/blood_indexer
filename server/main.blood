@@ -10,28 +10,38 @@ priv const ABOUT: str = "Full-text search for the Hero stack"
 priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.About { name: NAME, version: VERSION, line: ABOUT, commit: COMMIT, own: "", carried: carried.clone() } }
 
 /// What runs for each call.
-priv layer App(methods: Vec<rpcbin.Method>): rpcbin.Handler needs { indexer.engine.Engine } {
+priv layer App(methods: Vec<rpcbin.Method>, since: std.sync.Atomic<u64>): rpcbin.Handler needs { indexer.engine.Engine, std.sys.Clock } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         provide { rpcbin.Caller.Is(who) } {
             provide { indexer.db.DbApi.Live, indexer.docs.DocsApi.Live, indexer.system.SystemApi.Live } { rpc_dispatch(index, who, params)? }
         }
     }
     fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } { rpcbin.no_stream()? }
+    /// What is not committed yet, the end of the service commits. A merge would begin again.
+    fn rest() -> rpcbin.Resting { rpcbin.Resting { busy: if merges(since.load(.Acquire), std.sys.Clock.now()) { ["an index is merged"] } else { [] } } }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-priv fn listen(all: indexes.Indexes, end: std.sync.Atomic<bool>, server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
+/// `since`: when the look for something to merge began, 0 when there is none. One that finds nothing is over at once.
+pub fn merges(since: u64, now: u64) -> bool { since > 0 && now > since + 500_000_000 }
+
+priv fn listen(all: indexes.Indexes, end: std.sync.Atomic<bool>, since: std.sync.Atomic<u64>, server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
     needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
-    provide { indexer.engine.Engine.Here(all, std.sys.Clock.now(), end) } { provide { App(server.methods) } { rpcbin.serve_until_told(server, bus, watch) } }
+    provide { indexer.engine.Engine.Here(all, std.sys.Clock.now(), end) } { provide { App(server.methods, since) } { rpcbin.serve_until_told(server, bus, watch) } }
 }
 
 /// Merges what there is to merge, each second.
-priv fn merge(all: indexes.Indexes) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    while (try std.tasks.sleep(std.time.millis(1000))) is .Ok(_) { let _ = std.mem.trim_heap(); for f in all.merge(now_ms()) { std.sys.Stdio.eprintln("$NAME: a merge failed: $f") } }
+priv fn merge(all: indexes.Indexes, since: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.millis(1000))) is .Ok(_) {
+        let _ = std.mem.trim_heap()
+        since.store(std.sys.Clock.now(), .Release)
+        for f in all.merge(now_ms()) { std.sys.Stdio.eprintln("$NAME: a merge failed: $f") }
+        since.store(0, .Release)
+    }
 }
 
 /// Who asked for the end gets it, after the answer went out.
@@ -52,10 +62,11 @@ priv fn serve(about: command_line.About) -> u8
         let watch = rpcbin.stop_signals()?
         let all = indexes.Indexes.new(folder, fulltext.Settings {})
         let end = std.sync.Atomic.new(false)
+        let since = std.sync.Atomic.new(0u64)
         let code: u8 = scope {
-            let merging = fork { merge(all) }
+            let merging = fork { merge(all, since) }
             let ending = fork { watch_end(end) }
-            let code = listen(all, end, server, watch)
+            let code = listen(all, end, since, server, watch)
             // This waits for a merge that runs, and that one is told to stop.
             for f in all.close_all(now_ms()) { std.sys.Stdio.eprintln("$NAME: not committed: $f") }
             std.tasks.Task.cancel(move merging)

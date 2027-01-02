@@ -1,0 +1,8 @@
+/// When the service says that it is busy.
+namespace indexer
+
+test "a look that finds nothing to merge is no work, and a merge is" {
+    assert !merges(0, 9_000_000_000)
+    assert !merges(8_900_000_000, 9_000_000_000)
+    assert merges(8_000_000_000, 9_000_000_000)
+}
