@@ -1,0 +1,28 @@
+# What is in this repo. hlab has the rules: `hlab make` lists what it can do here.
+# blood_indexer: the contract is that of hero_indexer, the service has a name of its own
+# The program is hindex (server/): the server and the command line. The service keeps the name blood_indexer.
+
+[[program]]
+name = "hindex"
+dir = "server"
+
+[[task]]
+name = "contract"
+line = "Copy the contract again from ../hero_indexer, not the screens: those are ours. Commit it by itself"
+run = [["rsync", "-a", "--delete", "--exclude=/oschema", "--exclude=/happs", "--exclude=/happs2", "../hero_indexer/services/hero_indexer/", "services/hero_indexer/"], ["git", "status", "--short", "services"]]
+
+[[task]]
+name = "performance"
+line = "Rust beside ours: writes target/performance.json"
+after = ["release"]
+run = [["python3", "performance_test/measure.py"]]
+
+[[task]]
+name = "test-screens"
+line = "Open every page of the screens on the service that runs here"
+run = [["python3", "integration_test/screens.py"]]
+
+[[task]]
+name = "test-compat"
+line = "Blood and Rust: the same answers"
+run = [["python3", "compatibility_test/compare.py"]]
